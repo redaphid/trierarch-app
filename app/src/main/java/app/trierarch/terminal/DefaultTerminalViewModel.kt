@@ -188,7 +188,18 @@ class DefaultTerminalViewModel @JvmOverloads constructor(
             ),
         ),
         clipboard = AndroidTerminalClipboard(app),
-    )
+    ).also(::restartWhenExited)
+
+    /**
+     * The management shell is the only way to reach profiles, so `exit` or
+     * Ctrl-D starts a fresh shell in the same terminal instead of leaving it
+     * dead. The delay bounds a shell that exits at once to a slow loop.
+     */
+    private fun restartWhenExited(shell: NativePtySession) {
+        shell.setExitListener {
+            mainHandler.postDelayed({ runCatching(shell::start) }, INTERNAL_SHELL_RESTART_MILLIS)
+        }
+    }
 
     private fun usableInternalSession(): NativePtySession {
         if (!internalSession.isRunning()) internalSession = createInternalShell()
@@ -274,4 +285,8 @@ class DefaultTerminalViewModel @JvmOverloads constructor(
 
     private fun sessionDiagnosticLog(profileId: String): File =
         File(app.filesDir, "logs/sessions/$profileId.log")
+
+    private companion object {
+        const val INTERNAL_SHELL_RESTART_MILLIS = 500L
+    }
 }
