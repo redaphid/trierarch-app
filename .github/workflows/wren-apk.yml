@@ -1,0 +1,56 @@
+name: wren apk
+
+on:
+  push:
+    branches: [wren]
+  workflow_dispatch:
+
+env:
+  RUNTIME_TAG: v0.6.1
+  RUNTIME_APK: Trierarch-0.6.1.apk
+  RUNTIME_SHA256: d9a244b7f74c3eece8e03b54762fe6616337f10daf344c3fef8adf045e6cd6a1
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Fetch the upstream runtime APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download "$RUNTIME_TAG" -R Beauty114514/trierarch-app -p "$RUNTIME_APK" -D runtime
+          echo "$RUNTIME_SHA256  runtime/$RUNTIME_APK" | sha256sum -c -
+
+      - name: Write the signing config
+        env:
+          KEYSTORE_B64: ${{ secrets.WREN_KEYSTORE_B64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.WREN_KEYSTORE_PASSWORD }}
+        run: |
+          echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/wren.p12"
+          cat > keystore.properties <<EOF
+          storeFile=$RUNNER_TEMP/wren.p12
+          storePassword=$KEYSTORE_PASSWORD
+          keyAlias=wren
+          keyPassword=$KEYSTORE_PASSWORD
+          EOF
+
+      - name: Test and build
+        run: >
+          ./gradlew --no-daemon
+          -Ptrierarch.prebuiltRuntimeApk=runtime/${{ env.RUNTIME_APK }}
+          :app:testDebugUnitTest :app:assembleRelease
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: trierarch-wren-${{ github.sha }}
+          path: app/build/outputs/apk/release/*.apk
+          if-no-files-found: error
