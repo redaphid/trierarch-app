@@ -59,6 +59,37 @@ val dmabufDeviceReportAssetsDirectory = layout.buildDirectory.dir("generated/dma
 val inputReaderProjectDirectory = rootProject.projectDir.parentFile.resolve("trierarch-packages/input-reader")
 val inputReaderAssetsDirectory = layout.buildDirectory.dir("generated/inputReaderAssets")
 
+// An upstream release APK whose native libraries and runtime assets replace the
+// trierarch-packages build. Valid only for app-only changes on the commit that
+// APK was built from, since the Kotlin and JNI sides must match.
+val prebuiltRuntimeApk = providers.gradleProperty("trierarch.prebuiltRuntimeApk").orNull
+    ?.let { rootProject.file(it) }
+val prebuiltRuntimeDirectory = layout.buildDirectory.dir("generated/prebuiltRuntime")
+val sourceAssetsDirectory = file("src/main/assets")
+
+val extractPrebuiltRuntime by tasks.registering(Sync::class) {
+    group = "build"
+    description = "Takes native libraries and runtime assets from a release APK."
+    val apk = prebuiltRuntimeApk
+    if (apk != null) {
+        from(zipTree(apk)) {
+            include("lib/arm64-v8a/**", "assets/**")
+            // AGP writes the baseline profile, and source assets come from src.
+            exclude("assets/dexopt/**")
+            exclude(
+                fileTree(sourceAssetsDirectory).files.map {
+                    "assets/" + it.relativeTo(sourceAssetsDirectory).invariantSeparatorsPath
+                },
+            )
+        }
+        inputs.file(apk)
+    }
+    into(prebuiltRuntimeDirectory)
+    doFirst {
+        check(apk?.isFile == true) { "trierarch.prebuiltRuntimeApk is not a file: $apk" }
+    }
+}
+
 val prepareWaylandImeBridgeSysroot by tasks.registering(Exec::class) {
     group = "build"
     description = "Fetches the pinned Debian arm64 Wayland client build sysroot."
@@ -431,29 +462,35 @@ android {
     }
 
     sourceSets {
-        getByName("main").jniLibs.srcDirs(
-            nativeJniLibsDirectory.get().asFile,
-            cliCommandJniLibsDirectory.get().asFile,
-            prootJniLibsDirectory.get().asFile,
-            x11JniLibsDirectory.get().asFile,
-            waylandJniLibsDirectory.get().asFile,
-            adrenotoolsJniLibsDirectory.get().asFile,
-        )
-        // SourceSet accepts a concrete directory, not Gradle's Provider wrapper.
-        // `preBuild` explicitly depends on packageX11Assets below.
-        getByName("main").assets.srcDirs(
-            file("src/main/assets"),
-            x11AssetsDirectory.get().asFile,
-            virglAssetsDirectory.get().asFile,
-            pipewireAssetsDirectory.get().asFile,
-            guestCompatibilityAssetsDirectory.get().asFile,
-            gbmShimAssetsDirectory.get().asFile,
-            waylandImeBridgeAssetsDirectory.get().asFile,
-            sessionSupervisorAssetsDirectory.get().asFile,
-            droidspacesSupervisorAssetsDirectory.get().asFile,
-            dmabufDeviceReportAssetsDirectory.get().asFile,
-            inputReaderAssetsDirectory.get().asFile,
-        )
+        if (prebuiltRuntimeApk != null) {
+            val runtime = prebuiltRuntimeDirectory.get().asFile
+            getByName("main").jniLibs.srcDirs(runtime.resolve("lib"))
+            getByName("main").assets.srcDirs(sourceAssetsDirectory, runtime.resolve("assets"))
+        } else {
+            getByName("main").jniLibs.srcDirs(
+                nativeJniLibsDirectory.get().asFile,
+                cliCommandJniLibsDirectory.get().asFile,
+                prootJniLibsDirectory.get().asFile,
+                x11JniLibsDirectory.get().asFile,
+                waylandJniLibsDirectory.get().asFile,
+                adrenotoolsJniLibsDirectory.get().asFile,
+            )
+            // SourceSet accepts a concrete directory, not Gradle's Provider wrapper.
+            // `preBuild` explicitly depends on packageX11Assets below.
+            getByName("main").assets.srcDirs(
+                file("src/main/assets"),
+                x11AssetsDirectory.get().asFile,
+                virglAssetsDirectory.get().asFile,
+                pipewireAssetsDirectory.get().asFile,
+                guestCompatibilityAssetsDirectory.get().asFile,
+                gbmShimAssetsDirectory.get().asFile,
+                waylandImeBridgeAssetsDirectory.get().asFile,
+                sessionSupervisorAssetsDirectory.get().asFile,
+                droidspacesSupervisorAssetsDirectory.get().asFile,
+                dmabufDeviceReportAssetsDirectory.get().asFile,
+                inputReaderAssetsDirectory.get().asFile,
+            )
+        }
     }
     packaging {
         jniLibs {
@@ -463,6 +500,10 @@ android {
 }
 
 tasks.named("preBuild").configure {
+    if (prebuiltRuntimeApk != null) {
+        dependsOn(extractPrebuiltRuntime)
+        return@configure
+    }
     dependsOn(
         buildNativeArm64,
         packageCliCommandArm64,
