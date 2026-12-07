@@ -419,11 +419,11 @@ android {
     }
 
     defaultConfig {
-        applicationId = "app.trierarch"
+        applicationId = "app.trierarch.wren"
         minSdk = 24
         targetSdk = 28
         versionCode = 12
-        versionName = "0.6.1"
+        versionName = "0.6.1-wren.1"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
