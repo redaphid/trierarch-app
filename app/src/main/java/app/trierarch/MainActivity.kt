@@ -1,5 +1,7 @@
 package app.trierarch
 
+import android.content.Intent
+import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
 import android.util.Log
@@ -16,6 +18,8 @@ import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import app.trierarch.core.Command
+import app.trierarch.core.CommandOutcome
 import app.trierarch.core.Core
 import app.trierarch.core.ProfileService
 import app.trierarch.core.RootfsService
@@ -156,7 +160,43 @@ class MainActivity : AppCompatActivity() {
         ViewCompat.requestApplyInsets(terminalContainer)
 
         attachTerminalSession()
+        if (savedInstanceState == null) openRequestedProfile(intent)
     }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        openRequestedProfile(intent)
+    }
+
+    /**
+     * Opens the profile an intent names, in its `profile` extra or in the
+     * meta-data of the launcher entry that sent it. A running profile is only
+     * shown and a stopped one is started, as `trierarch open` and `run` do.
+     */
+    private fun openRequestedProfile(intent: Intent) {
+        val id = requestedProfile(intent) ?: return
+        val command = if (terminalViewModel.isProfileRunning(id)) {
+            Command.Session.Open(id)
+        } else {
+            Command.Session.Run(id)
+        }
+        core.submit(command) { outcome ->
+            when (outcome) {
+                is CommandOutcome.Success -> outcome.afterReply?.invoke()
+                is CommandOutcome.Failure ->
+                    Toast.makeText(this, outcome.error.message, Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
+    private fun requestedProfile(intent: Intent): String? =
+        intent.getStringExtra(EXTRA_PROFILE) ?: intent.component?.let { component ->
+            runCatching {
+                packageManager.getActivityInfo(component, PackageManager.GET_META_DATA)
+                    .metaData?.getString(META_DATA_PROFILE)
+            }.getOrNull()
+        }
 
     private fun attachTerminalSession() {
         val view = terminalView ?: return
@@ -449,10 +489,13 @@ class MainActivity : AppCompatActivity() {
                 values().firstOrNull { it.value == value } ?: OVERLAY
         }
     }
-    private companion object {
-        const val TAG = "TrierarchSurface"
-        const val KEY_DESKTOP_IME_MODE = "desktop_ime_mode"
-        const val KEY_POINTER_MODE = "pointer_mode"
+    companion object {
+        /** Intent extra naming the profile to open, e.g. from `am start --es profile <id>`. */
+        const val EXTRA_PROFILE = "profile"
+        private const val META_DATA_PROFILE = "app.trierarch.profile"
+        private const val TAG = "TrierarchSurface"
+        private const val KEY_DESKTOP_IME_MODE = "desktop_ime_mode"
+        private const val KEY_POINTER_MODE = "pointer_mode"
     }
 
     private enum class DisplaySurface {

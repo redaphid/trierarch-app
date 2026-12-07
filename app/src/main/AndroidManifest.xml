@@ -20,6 +20,7 @@
             android:name=".MainActivity"
             android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|navigation"
             android:exported="true"
+            android:launchMode="singleTask"
             android:windowSoftInputMode="adjustResize">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
@@ -27,6 +28,25 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+        <!-- A home-screen entry straight into one profile. Static shortcuts
+             would launch with FLAG_ACTIVITY_CLEAR_TASK and destroy the running
+             session's activity, so this is an alias instead. -->
+        <activity-alias
+            android:name=".HyprlandLauncher"
+            android:exported="true"
+            android:icon="@drawable/ic_launcher_desktop"
+            android:label="@string/hyprland_launcher"
+            android:roundIcon="@drawable/ic_launcher_desktop"
+            android:targetActivity=".MainActivity">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+            <meta-data
+                android:name="app.trierarch.profile"
+                android:value="trierarch-arch-proot-hyprland" />
+        </activity-alias>
         <service
             android:name="com.termux.x11.X11ServerService"
             android:exported="false"
