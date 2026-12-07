@@ -89,6 +89,14 @@ class WaylandSurfaceView(
     override fun onHoverEvent(event: MotionEvent): Boolean =
         inputRouter.onHoverEvent(this, event) || super.onHoverEvent(event)
 
+    /**
+     * Keys from a physical keyboard reach the guest before the IME. Otherwise
+     * an IME such as Gboard commits letters as text and keeps its own Caps Lock
+     * state, so a chord like Caps(Super)+C never reaches the compositor.
+     */
+    override fun dispatchKeyEventPreIme(event: KeyEvent): Boolean =
+        keyboardRouter.dispatchAndroidEvent(event) || super.dispatchKeyEventPreIme(event)
+
     override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean =
         keyboardRouter.dispatchAndroidEvent(event) || super.onKeyDown(keyCode, event)
 
