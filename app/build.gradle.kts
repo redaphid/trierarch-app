@@ -444,6 +444,9 @@ android {
             val releaseSigning = signingConfigs.findByName("release")
                 ?: error("release signing requires trierarch-app/keystore.properties")
             signingConfig = releaseSigning
+            // wren: `adb shell run-as app.trierarch.wren` reaches the app's
+            // files, profiles and CLI without typing on the phone.
+            isDebuggable = true
             optimization {
                 enable = false
             }
