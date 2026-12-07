@@ -13,6 +13,8 @@ env:
 jobs:
   apk:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
 
@@ -49,8 +51,11 @@ jobs:
           -Ptrierarch.prebuiltRuntimeApk=runtime/${{ env.RUNTIME_APK }}
           :app:testDebugUnitTest :app:assembleRelease
 
-      - uses: actions/upload-artifact@v4
-        with:
-          name: trierarch-wren-${{ github.sha }}
-          path: app/build/outputs/apk/release/*.apk
-          if-no-files-found: error
+      - name: Publish the APK as a release
+        if: github.ref == 'refs/heads/wren'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NOTES: "Branch wren at ${{ github.sha }}, on upstream ${{ env.RUNTIME_TAG }}. Install: adb install -r trierarch-wren.apk"
+        run: |
+          cp app/build/outputs/apk/release/app-release.apk trierarch-wren.apk
+          gh release create "wren-$GITHUB_RUN_NUMBER" trierarch-wren.apk --target "$GITHUB_SHA" --title "Trierarch wren build $GITHUB_RUN_NUMBER" --notes "$NOTES"
