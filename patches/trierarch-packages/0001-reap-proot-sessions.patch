@@ -1,0 +1,224 @@
+From 228fff72f1e4d9e685725c35bc98ece7bd3f3be7 Mon Sep 17 00:00:00 2001
+From: hypnodroid <iam@aaronherres.com>
+Date: Mon, 7 Dec 2026 18:48:47 -0700
+Subject: [PATCH] fix(native): reap PRoot sessions and report their exit
+
+open_proot_spawned started a reader but no reaper, so nothing ever
+waited for the PRoot child. When the guest's launch command exited,
+PRoot stayed a zombie, onSessionExited never fired, and the app kept
+the profile as running: reopening it showed a dead Wayland surface
+instead of starting it again. Closing a session left a zombie too.
+
+PRoot sessions now get the same reaper as command sessions. The reaper
+waits with WNOWAIT first and disarms ChildProcess's SIGTERM while the
+pid is still a zombie, so a later close() cannot signal a reused pid.
+The session kind is now explicit, so close() no longer mistakes a
+reaped PRoot session for a process-group-owning command session.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ native/src/session.rs | 137 +++++++++++++++++++++++++++++++++++++-----
+ 1 file changed, 122 insertions(+), 15 deletions(-)
+
+diff --git a/native/src/session.rs b/native/src/session.rs
+index 5508a02..8ba3229 100644
+--- a/native/src/session.rs
++++ b/native/src/session.rs
+@@ -88,7 +88,8 @@ struct Session {
+     pid: libc::pid_t,
+     writer: Mutex<Option<Box<dyn Write + Send>>>,
+     master_fd: RawFd,
+-    proot_child: Mutex<Option<proot::ChildProcess>>,
++    /// None for the generic command path, which owns a process group instead.
++    proot_child: Option<Mutex<Option<proot::ChildProcess>>>,
+     closed: AtomicBool,
+ }
+ 
+@@ -163,7 +164,7 @@ impl SessionManager {
+             pid: spawned.pid,
+             writer: Mutex::new(Some(Box::new(std::fs::File::from(spawned.master)))),
+             master_fd,
+-            proot_child: Mutex::new(None),
++            proot_child: None,
+             closed: AtomicBool::new(false),
+         });
+         self.sessions
+@@ -187,18 +188,20 @@ impl SessionManager {
+         events: Arc<dyn SessionEvents>,
+     ) -> io::Result<SessionId> {
+         let id = self.next_session_id();
++        let pid = child.pid.as_raw();
+         let session = Arc::new(Session {
+-            pid: child.pid.as_raw(),
++            pid,
+             writer: Mutex::new(Some(writer)),
+             master_fd,
+-            proot_child: Mutex::new(Some(child)),
++            proot_child: Some(Mutex::new(Some(child))),
+             closed: AtomicBool::new(false),
+         });
+         self.sessions
+             .lock()
+             .expect("session registry poisoned")
+-            .insert(id, session);
+-        spawn_reader_file(id, reader, events);
++            .insert(id, session.clone());
++        spawn_reader_file(id, reader, events.clone());
++        spawn_reaper(id, pid, session, self.sessions.clone(), events);
+         Ok(id)
+     }
+ 
+@@ -252,18 +255,14 @@ impl Session {
+         if self.closed.swap(true, Ordering::AcqRel) {
+             return;
+         }
+-        if self
+-            .proot_child
+-            .lock()
+-            .expect("session child poisoned")
+-            .take()
+-            .is_none()
+-        {
++        match &self.proot_child {
++            // Dropping the child sends it SIGTERM, unless the reaper took it first.
++            Some(child) => drop(child.lock().expect("session child poisoned").take()),
+             // The generic command path owns a process group.
+-            unsafe {
++            None => unsafe {
+                 libc::kill(-self.pid, libc::SIGHUP);
+                 libc::kill(-self.pid, libc::SIGTERM);
+-            }
++            },
+         }
+         self.writer.lock().expect("session writer poisoned").take();
+     }
+@@ -307,6 +306,12 @@ fn spawn_reaper(
+     events: Arc<dyn SessionEvents>,
+ ) {
+     thread::spawn(move || {
++        wait_for_exit_keeping_zombie(pid);
++        // Dropping a PRoot child sends it SIGTERM. Once the pid is reaped it
++        // can belong to another process, so disarm that while it is a zombie.
++        if let Some(child) = &session.proot_child {
++            std::mem::forget(child.lock().expect("session child poisoned").take());
++        }
+         let result = wait_for_child(pid);
+         session.closed.store(true, Ordering::Release);
+         session
+@@ -326,6 +331,25 @@ fn spawn_reaper(
+     });
+ }
+ 
++fn wait_for_exit_keeping_zombie(pid: libc::pid_t) {
++    loop {
++        // SAFETY: pid is this session's child and info is valid output storage.
++        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
++        let result = unsafe {
++            libc::waitid(
++                libc::P_PID,
++                pid as libc::id_t,
++                &mut info,
++                libc::WEXITED | libc::WNOWAIT,
++            )
++        };
++        if result < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
++            continue;
++        }
++        return;
++    }
++}
++
+ fn wait_for_child(pid: libc::pid_t) -> SessionResult {
+     let mut status = 0;
+     loop {
+@@ -512,4 +536,87 @@ mod tests {
+         assert!(output.windows(14).any(|window| window == b"received:hello"));
+         assert_eq!(result, SessionResult::Exited(0));
+     }
++
++    /// Registers a shell through the PRoot session path, as `open_proot` does
++    /// after `fork_pty_shell`, without needing a PRoot binary on the host.
++    fn open_as_proot(
++        manager: &SessionManager,
++        script: &str,
++        events: Arc<RecordingEvents>,
++    ) -> (SessionId, libc::pid_t) {
++        let spawned = pty::spawn(
++            &PathBuf::from("/bin/sh"),
++            &["-c".into(), script.into()],
++            &PathBuf::from("/tmp"),
++            &["PATH=/usr/bin:/bin".into(), "TERM=xterm-256color".into()],
++            24,
++            80,
++        )
++        .expect("spawn PTY shell");
++        let pid = spawned.pid;
++        let master_fd = spawned.master.as_raw_fd();
++        let reader = std::fs::File::from(duplicate_fd(master_fd).expect("dup PTY master"));
++        let child = proot::ChildProcess {
++            pid: nix::unistd::Pid::from_raw(pid),
++        };
++        let id = manager
++            .open_proot_spawned(
++                child,
++                reader,
++                Box::new(std::fs::File::from(spawned.master)),
++                master_fd,
++                events,
++            )
++            .expect("register PRoot session");
++        (id, pid)
++    }
++
++    fn is_reaped(pid: libc::pid_t) -> bool {
++        let deadline = Instant::now() + Duration::from_secs(2);
++        while Instant::now() < deadline {
++            // A zombie keeps its /proc entry until its parent waits for it.
++            if !std::path::Path::new(&format!("/proc/{pid}")).exists() {
++                return true;
++            }
++            thread::sleep(Duration::from_millis(10));
++        }
++        false
++    }
++
++    #[test]
++    fn reports_and_reaps_a_proot_session_that_exits_on_its_own() {
++        let manager = SessionManager::new();
++        let events = Arc::new(RecordingEvents::default());
++        let (session_id, pid) = open_as_proot(&manager, "printf ready; exit 5", events.clone());
++
++        let (_, result) = events.wait_for_exit_and_output(b"ready");
++        assert_eq!(result, SessionResult::Exited(5));
++        assert!(is_reaped(pid), "PRoot child {pid} left as a zombie");
++        assert!(
++            !manager.close(session_id),
++            "exited session still registered"
++        );
++    }
++
++    #[test]
++    fn closing_a_live_proot_session_reaps_it() {
++        let manager = SessionManager::new();
++        let events = Arc::new(RecordingEvents::default());
++        let (session_id, pid) =
++            open_as_proot(&manager, "printf ready; exec sleep 30", events.clone());
++        let deadline = Instant::now() + Duration::from_secs(2);
++        while !events
++            .state
++            .lock()
++            .expect("test state poisoned")
++            .0
++            .ends_with(b"ready")
++        {
++            assert!(Instant::now() < deadline, "shell never started");
++            thread::sleep(Duration::from_millis(10));
++        }
++
++        assert!(manager.close(session_id));
++        assert!(is_reaped(pid), "closed PRoot child {pid} left as a zombie");
++    }
+ }
+-- 
+2.51.0.windows.2
+

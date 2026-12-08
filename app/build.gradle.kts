@@ -67,10 +67,16 @@ val prebuiltRuntimeApk = providers.gradleProperty("trierarch.prebuiltRuntimeApk"
 val prebuiltRuntimeDirectory = layout.buildDirectory.dir("generated/prebuiltRuntime")
 val sourceAssetsDirectory = file("src/main/assets")
 
+// A libtrierarch_native.so built from patched trierarch-packages source at the
+// commit the runtime APK was built from; it replaces the APK's copy.
+val nativeLibraryOverride = providers.gradleProperty("trierarch.nativeLibrary").orNull
+    ?.let { rootProject.file(it) }
+
 val extractPrebuiltRuntime by tasks.registering(Sync::class) {
     group = "build"
     description = "Takes native libraries and runtime assets from a release APK."
     val apk = prebuiltRuntimeApk
+    val nativeLibrary = nativeLibraryOverride
     if (apk != null) {
         from(zipTree(apk)) {
             include("lib/arm64-v8a/**", "assets/**")
@@ -81,12 +87,22 @@ val extractPrebuiltRuntime by tasks.registering(Sync::class) {
                     "assets/" + it.relativeTo(sourceAssetsDirectory).invariantSeparatorsPath
                 },
             )
+            if (nativeLibrary != null) exclude("lib/arm64-v8a/libtrierarch_native.so")
         }
         inputs.file(apk)
+    }
+    if (nativeLibrary != null) {
+        from(nativeLibrary) {
+            into("lib/arm64-v8a")
+            rename { "libtrierarch_native.so" }
+        }
     }
     into(prebuiltRuntimeDirectory)
     doFirst {
         check(apk?.isFile == true) { "trierarch.prebuiltRuntimeApk is not a file: $apk" }
+        check(nativeLibrary == null || nativeLibrary.isFile) {
+            "trierarch.nativeLibrary is not a file: $nativeLibrary"
+        }
     }
 }
 

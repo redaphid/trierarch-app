@@ -9,6 +9,9 @@ env:
   RUNTIME_TAG: v0.6.1
   RUNTIME_APK: Trierarch-0.6.1.apk
   RUNTIME_SHA256: d9a244b7f74c3eece8e03b54762fe6616337f10daf344c3fef8adf045e6cd6a1
+  # The trierarch-packages commit RUNTIME_APK was built from. Its native
+  # library is rebuilt with patches/trierarch-packages applied.
+  PACKAGES_COMMIT: a0015e42529727170ed69387de105ff9d759c5c6
 
 jobs:
   apk:
@@ -32,6 +35,23 @@ jobs:
           gh release download "$RUNTIME_TAG" -R Beauty114514/trierarch-app -p "$RUNTIME_APK" -D runtime
           echo "$RUNTIME_SHA256  runtime/$RUNTIME_APK" | sha256sum -c -
 
+      - uses: actions/checkout@v4
+        with:
+          repository: Beauty114514/trierarch-packages
+          ref: ${{ env.PACKAGES_COMMIT }}
+          path: packages
+
+      - name: Patch, test and build the native library
+        working-directory: packages
+        run: |
+          git -c user.name=ci -c user.email=ci@localhost am ../patches/trierarch-packages/*.patch
+          cd native
+          cargo test --lib
+          rustup target add aarch64-linux-android
+          cargo install cargo-ndk --locked
+          ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME" cargo ndk -t arm64-v8a -P 24             -o "$RUNNER_TEMP/jni" build --release --lib
+          ls -l "$RUNNER_TEMP/jni/arm64-v8a/libtrierarch_native.so"
+
       - name: Write the signing config
         env:
           KEYSTORE_B64: ${{ secrets.WREN_KEYSTORE_B64 }}
@@ -49,13 +69,14 @@ jobs:
         run: >
           ./gradlew --no-daemon
           -Ptrierarch.prebuiltRuntimeApk=runtime/${{ env.RUNTIME_APK }}
+          -Ptrierarch.nativeLibrary=${{ runner.temp }}/jni/arm64-v8a/libtrierarch_native.so
           :app:testDebugUnitTest :app:assembleRelease
 
       - name: Publish the APK as a release
         if: github.ref == 'refs/heads/wren'
         env:
           GH_TOKEN: ${{ github.token }}
-          NOTES: "Branch wren at ${{ github.sha }}, on upstream ${{ env.RUNTIME_TAG }}. Install: adb install -r trierarch-wren.apk"
+          NOTES: "Branch wren at ${{ github.sha }}, on upstream ${{ env.RUNTIME_TAG }} with patches/trierarch-packages. Install: adb install -r trierarch-wren.apk"
         run: |
           cp app/build/outputs/apk/release/app-release.apk trierarch-wren.apk
           gh release create "wren-$GITHUB_RUN_NUMBER" trierarch-wren.apk --target "$GITHUB_SHA" --title "Trierarch wren build $GITHUB_RUN_NUMBER" --notes "$NOTES"
