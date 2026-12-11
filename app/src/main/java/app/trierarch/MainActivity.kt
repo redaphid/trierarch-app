@@ -155,7 +155,9 @@ class MainActivity : AppCompatActivity() {
             insets
         }
         setContentView(terminalContainer)
-        onBackPressedDispatcher.addCallback(this) { finish() }
+        // Finishing would clear the view model, which stops every running
+        // session. Back only hides the app, so the launcher can re-show it.
+        onBackPressedDispatcher.addCallback(this) { moveTaskToBack(true) }
         applyImeMode(displayedSurface)
         ViewCompat.requestApplyInsets(terminalContainer)
 
