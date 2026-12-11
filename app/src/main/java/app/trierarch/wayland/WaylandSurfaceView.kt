@@ -20,7 +20,7 @@ class WaylandSurfaceView(
 ) : SurfaceView(context), SurfaceHolder.Callback {
     private val inputRouter = PointerInputRouter(context, WaylandPointerEventSink) {
         WaylandBridge.setCursorVisible(it)
-    }
+    }.apply { setTouchSink(WaylandTouchEventSink) }
     private val keyboardRouter = PhysicalKeyboardRouter { event ->
         WaylandBridge.setKeyboardKey(
             keyCode = event.keyCode,

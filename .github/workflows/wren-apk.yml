@@ -10,7 +10,7 @@ env:
   RUNTIME_APK: Trierarch-0.6.1.apk
   RUNTIME_SHA256: d9a244b7f74c3eece8e03b54762fe6616337f10daf344c3fef8adf045e6cd6a1
   # The trierarch-packages commit RUNTIME_APK was built from. Its native
-  # library is rebuilt with patches/trierarch-packages applied.
+  # libraries (PTY host, Wayland host) are rebuilt with patches/trierarch-packages.
   PACKAGES_COMMIT: a0015e42529727170ed69387de105ff9d759c5c6
 
 jobs:
@@ -52,6 +52,24 @@ jobs:
           ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME" cargo ndk -t arm64-v8a -P 24             -o "$RUNNER_TEMP/jni" build --release --lib
           ls -l "$RUNNER_TEMP/jni/arm64-v8a/libtrierarch_native.so"
 
+      # Only the host library is taken from this build; it links against the
+      # libwayland-server and libffi already in the runtime APK.
+      - name: Test and build the patched Wayland host
+        working-directory: packages/wayland-host
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq meson ninja-build pkg-config libwayland-dev wayland-protocols \
+            libexpat1-dev libegl-dev libgles-dev
+          ./scripts/fetch.sh
+          # libwayland's build wants a wayland-scanner of its own version.
+          meson setup "$RUNNER_TEMP/scanner-build" sources/wayland --prefix="$RUNNER_TEMP/scanner" \
+            --libdir=lib -Dlibraries=false -Dtests=false -Ddocumentation=false -Ddtd_validation=false
+          meson install -C "$RUNNER_TEMP/scanner-build"
+          export PATH="$RUNNER_TEMP/scanner/bin:$PATH"
+          export PKG_CONFIG_PATH_FOR_BUILD="$RUNNER_TEMP/scanner/lib/pkgconfig"
+          ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME" ./scripts/build-android.sh
+          cp dist/android/arm64-v8a/libtrierarch-wayland-host.so "$RUNNER_TEMP/jni/arm64-v8a/"
+
       - name: Write the signing config
         env:
           KEYSTORE_B64: ${{ secrets.WREN_KEYSTORE_B64 }}
@@ -70,6 +88,7 @@ jobs:
           ./gradlew --no-daemon
           -Ptrierarch.prebuiltRuntimeApk=runtime/${{ env.RUNTIME_APK }}
           -Ptrierarch.nativeLibrary=${{ runner.temp }}/jni/arm64-v8a/libtrierarch_native.so
+          -Ptrierarch.waylandHostLibrary=${{ runner.temp }}/jni/arm64-v8a/libtrierarch-wayland-host.so
           :app:testDebugUnitTest :app:assembleRelease
 
       - name: Publish the APK as a release

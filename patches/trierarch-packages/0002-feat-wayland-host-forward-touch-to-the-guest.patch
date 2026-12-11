@@ -1,0 +1,378 @@
+From 375513163f1b0d3a7ea137f7473585320e256d52 Mon Sep 17 00:00:00 2001
+From: hypnodroid <iam@aaronherres.com>
+Date: Thu, 10 Dec 2026 23:41:40 -0700
+Subject: [PATCH] feat(wayland-host): forward touch to the guest
+
+The seat advertised wl_touch but never sent an event. Track wl_touch
+resources and send down/motion/up/frame/cancel in the same coordinates
+as the pointer, and tell the app whether the guest asked for touch so it
+can keep emulating a pointer when it did not.
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+---
+ wayland-host/src/compositor.c             |  1 +
+ wayland-host/src/compositor.h             | 12 +++
+ wayland-host/src/jni_bridge.c             | 33 ++++++++
+ wayland-host/src/seat.c                   | 92 ++++++++++++++++++++++-
+ wayland-host/src/server_internal.h        | 13 ++++
+ wayland-host/tests/host/test_seat_input.c | 54 +++++++++++++
+ 6 files changed, 201 insertions(+), 4 deletions(-)
+
+diff --git a/wayland-host/src/compositor.c b/wayland-host/src/compositor.c
+index 5039f45..3689ecf 100644
+--- a/wayland-host/src/compositor.c
++++ b/wayland-host/src/compositor.c
+@@ -151,6 +151,7 @@ wayland_server_t *trierarch_wayland_create(const char *runtime_dir, bool dmabuf_
+     wl_list_init(&server->output_resources);
+     wl_list_init(&server->xdg_output_resources);
+     wl_list_init(&server->pointer_resources);
++    wl_list_init(&server->touch_resources);
+     wl_list_init(&server->keyboard_resources);
+     server->wake_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+     server->telemetry_fd = timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC | TFD_NONBLOCK);
+diff --git a/wayland-host/src/compositor.h b/wayland-host/src/compositor.h
+index fa07400..956373e 100644
+--- a/wayland-host/src/compositor.h
++++ b/wayland-host/src/compositor.h
+@@ -26,6 +26,18 @@ void trierarch_pointer_set_button(wayland_server_t *server,
+         int button, bool pressed, uint32_t time_ms);
+ void trierarch_pointer_scroll(wayland_server_t *server,
+         float delta_x, float delta_y, uint32_t source, uint32_t time_ms);
++/* Touch points are Android pointer ids (0..31) in SurfaceView pixels. */
++enum trierarch_touch_action {
++    TRIERARCH_TOUCH_DOWN,
++    TRIERARCH_TOUCH_MOTION,
++    TRIERARCH_TOUCH_UP,
++    TRIERARCH_TOUCH_FRAME,
++    TRIERARCH_TOUCH_CANCEL,
++};
++void trierarch_touch_event(wayland_server_t *server, int action, int32_t id,
++        float x, float y, uint32_t time_ms);
++/* True once the guest compositor has asked for wl_touch. */
++bool trierarch_touch_available(wayland_server_t *server);
+ void trierarch_pointer_reset(wayland_server_t *server, uint32_t time_ms);
+ void trierarch_pointer_set_cursor_visible(wayland_server_t *server, bool visible);
+ void trierarch_keyboard_set_key(wayland_server_t *server, uint32_t key,
+diff --git a/wayland-host/src/jni_bridge.c b/wayland-host/src/jni_bridge.c
+index 6bdaeaa..53d4135 100644
+--- a/wayland-host/src/jni_bridge.c
++++ b/wayland-host/src/jni_bridge.c
+@@ -40,6 +40,7 @@ enum host_command_type {
+     HOST_COMMAND_CURSOR_VISIBLE,
+     HOST_COMMAND_KEYBOARD_KEY,
+     HOST_COMMAND_KEYBOARD_EVDEV,
++    HOST_COMMAND_TOUCH,
+ };
+ 
+ struct host_command {
+@@ -53,6 +54,7 @@ struct host_command {
+         struct { float x, y; uint32_t source, time_ms; } pointer_scroll;
+         struct { uint32_t time_ms; } pointer_reset;
+         struct { bool visible; } cursor_visible;
++        struct { int action, id; float x, y; uint32_t time_ms; } touch;
+         struct { uint32_t key, time_ms; bool pressed; } keyboard_key;
+     } data;
+ };
+@@ -141,6 +143,11 @@ static void process_commands(wayland_server_t *active_server) {
+         case HOST_COMMAND_POINTER_RESET:
+             trierarch_pointer_reset(active_server, command->data.pointer_reset.time_ms);
+             break;
++        case HOST_COMMAND_TOUCH:
++            trierarch_touch_event(active_server, command->data.touch.action,
++                    command->data.touch.id, command->data.touch.x, command->data.touch.y,
++                    command->data.touch.time_ms);
++            break;
+         case HOST_COMMAND_CURSOR_VISIBLE:
+             trierarch_pointer_set_cursor_visible(active_server,
+                     command->data.cursor_visible.visible);
+@@ -343,6 +350,32 @@ Java_app_trierarch_wayland_WaylandBridge_nativeResetPointer(JNIEnv *env, jobject
+     if (!queued) free(command);
+ }
+ 
++JNIEXPORT void JNICALL
++Java_app_trierarch_wayland_WaylandBridge_nativeTouch(JNIEnv *env, jobject object,
++        jint action, jint id, jfloat x, jfloat y, jint time_ms) {
++    (void)env; (void)object;
++    struct host_command *command = new_command(HOST_COMMAND_TOUCH);
++    if (!command) return;
++    command->data.touch.action = action;
++    command->data.touch.id = id;
++    command->data.touch.x = x;
++    command->data.touch.y = y;
++    command->data.touch.time_ms = (uint32_t)time_ms;
++    pthread_mutex_lock(&server_mutex);
++    bool queued = enqueue_command_locked(command);
++    pthread_mutex_unlock(&server_mutex);
++    if (!queued) free(command);
++}
++
++JNIEXPORT jboolean JNICALL
++Java_app_trierarch_wayland_WaylandBridge_nativeHasTouchClient(JNIEnv *env, jobject object) {
++    (void)env; (void)object;
++    pthread_mutex_lock(&server_mutex);
++    bool available = server && trierarch_touch_available(server);
++    pthread_mutex_unlock(&server_mutex);
++    return available ? JNI_TRUE : JNI_FALSE;
++}
++
+ JNIEXPORT void JNICALL
+ Java_app_trierarch_wayland_WaylandBridge_nativeSetCursorVisible(JNIEnv *env, jobject object,
+         jboolean visible) {
+diff --git a/wayland-host/src/seat.c b/wayland-host/src/seat.c
+index a7f4ae7..e26ff1e 100644
+--- a/wayland-host/src/seat.c
++++ b/wayland-host/src/seat.c
+@@ -113,9 +113,9 @@ static void pointer_set_scene(struct wayland_server *server,
+     trierarch_wayland_request_render(server);
+ }
+ 
+-void trierarch_pointer_move_absolute(struct wayland_server *server,
+-        float x, float y, uint32_t time_ms) {
+-    if (!server) return;
++/* Android SurfaceView pixels to guest scene coordinates. */
++static void view_to_scene(const struct wayland_server *server, float *view_x, float *view_y) {
++    float x = *view_x, y = *view_y;
+     float scene_w, scene_h;
+     pointer_scene_size(server, &scene_w, &scene_h);
+     if (server->output_scale > 0) {
+@@ -127,6 +127,14 @@ void trierarch_pointer_move_absolute(struct wayland_server *server,
+         if (input_w > 0) x = x * scene_w / input_w;
+         if (input_h > 0) y = y * scene_h / input_h;
+     }
++    *view_x = x;
++    *view_y = y;
++}
++
++void trierarch_pointer_move_absolute(struct wayland_server *server,
++        float x, float y, uint32_t time_ms) {
++    if (!server) return;
++    view_to_scene(server, &x, &y);
+     pointer_set_scene(server, x, y, time_ms);
+ }
+ 
+@@ -188,6 +196,57 @@ void trierarch_pointer_scroll(struct wayland_server *server,
+     }
+ }
+ 
++#define FOR_EACH_TOUCH_OF_FOCUS(server, tracked) \
++    wl_list_for_each(tracked, &(server)->touch_resources, link) \
++        if (wl_resource_get_client(tracked->resource) == \
++                wl_resource_get_client((server)->touch_focus->wl_surface))
++
++void trierarch_touch_event(struct wayland_server *server, int action, int32_t id,
++        float x, float y, uint32_t time_ms) {
++    if (!server) return;
++    if (action == TRIERARCH_TOUCH_DOWN && !server->touch_down)
++        server->touch_focus = find_pointer_target(server);
++    if (!server->touch_focus || !server->touch_focus->wl_surface) return;
++
++    struct touch_resource *tracked;
++    if (action == TRIERARCH_TOUCH_CANCEL) {
++        if (!server->touch_down) return;
++        FOR_EACH_TOUCH_OF_FOCUS(server, tracked) wl_touch_send_cancel(tracked->resource);
++        server->touch_down = 0;
++        return;
++    }
++    if (action == TRIERARCH_TOUCH_FRAME) {
++        FOR_EACH_TOUCH_OF_FOCUS(server, tracked) wl_touch_send_frame(tracked->resource);
++        return;
++    }
++
++    if (id < 0 || id > 31) return;
++    uint32_t bit = 1u << id;
++    bool down = server->touch_down & bit;
++    view_to_scene(server, &x, &y);
++    if (action == TRIERARCH_TOUCH_DOWN && !down) {
++        uint32_t serial = wl_display_next_serial(server->display);
++        FOR_EACH_TOUCH_OF_FOCUS(server, tracked)
++            wl_touch_send_down(tracked->resource, serial, time_ms,
++                    server->touch_focus->wl_surface, id,
++                    wl_fixed_from_double(x), wl_fixed_from_double(y));
++        server->touch_down |= bit;
++    } else if (action == TRIERARCH_TOUCH_MOTION && down) {
++        FOR_EACH_TOUCH_OF_FOCUS(server, tracked)
++            wl_touch_send_motion(tracked->resource, time_ms, id,
++                    wl_fixed_from_double(x), wl_fixed_from_double(y));
++    } else if (action == TRIERARCH_TOUCH_UP && down) {
++        uint32_t serial = wl_display_next_serial(server->display);
++        FOR_EACH_TOUCH_OF_FOCUS(server, tracked)
++            wl_touch_send_up(tracked->resource, serial, time_ms, id);
++        server->touch_down &= ~bit;
++    }
++}
++
++bool trierarch_touch_available(struct wayland_server *server) {
++    return server && __atomic_load_n(&server->touch_resource_count, __ATOMIC_RELAXED) > 0;
++}
++
+ void trierarch_seat_surface_destroyed(struct wayland_server *server,
+         struct compositor_surface *surface) {
+     if (!server || !surface) return;
+@@ -198,6 +257,10 @@ void trierarch_seat_surface_destroyed(struct wayland_server *server,
+          * the next surface does not inherit a stuck button. */
+         server->pointer_buttons = 0;
+     }
++    if (server->touch_focus == surface) {
++        server->touch_focus = NULL;
++        server->touch_down = 0;
++    }
+     if (server->keyboard_focus == surface) {
+         server->keyboard_focus = NULL;
+         /* Keep modifier locks, but do not leave a pressed key latched to a
+@@ -408,6 +471,15 @@ static const struct wl_touch_interface touch_impl = {
+     .release = seat_release,
+ };
+ 
++static void touch_resource_destroy(struct wl_listener *listener, void *data) {
++    (void)data;
++    struct touch_resource *tracked = wl_container_of(listener, tracked, destroy_listener);
++    __atomic_sub_fetch(&tracked->server->touch_resource_count, 1, __ATOMIC_RELAXED);
++    wl_list_remove(&tracked->link);
++    wl_list_remove(&tracked->destroy_listener.link);
++    free(tracked);
++}
++
+ static void seat_get_pointer(struct wl_client *client, struct wl_resource *seat,
+         uint32_t id) {
+     uint32_t version = (uint32_t)wl_resource_get_version(seat);
+@@ -463,7 +535,19 @@ static void seat_get_touch(struct wl_client *client, struct wl_resource *seat,
+         wl_client_post_no_memory(client);
+         return;
+     }
+-    wl_resource_set_implementation(resource, &touch_impl, NULL, NULL);
++    struct wayland_server *server = wl_resource_get_user_data(seat);
++    wl_resource_set_implementation(resource, &touch_impl, server, NULL);
++    struct touch_resource *tracked = calloc(1, sizeof(*tracked));
++    if (!tracked) {
++        wl_client_post_no_memory(client);
++        return;
++    }
++    tracked->resource = resource;
++    tracked->server = server;
++    tracked->destroy_listener.notify = touch_resource_destroy;
++    wl_resource_add_destroy_listener(resource, &tracked->destroy_listener);
++    wl_list_insert(&server->touch_resources, &tracked->link);
++    __atomic_add_fetch(&server->touch_resource_count, 1, __ATOMIC_RELAXED);
+ }
+ 
+ static const struct wl_seat_interface seat_impl = {
+diff --git a/wayland-host/src/server_internal.h b/wayland-host/src/server_internal.h
+index 72c5eba..0b28f15 100644
+--- a/wayland-host/src/server_internal.h
++++ b/wayland-host/src/server_internal.h
+@@ -181,6 +181,13 @@ struct pointer_resource {
+     struct wl_resource *resource;
+ };
+ 
++struct touch_resource {
++    struct wl_resource *resource;
++    struct wayland_server *server;
++    struct wl_listener destroy_listener;
++    struct wl_list link;
++};
++
+ struct keyboard_resource {
+     struct wl_list link;
+     struct wl_listener destroy_listener;
+@@ -209,6 +216,12 @@ struct wayland_server {
+     struct wl_list xdg_output_resources;
+     struct wl_list pointer_resources;
+     struct wl_list keyboard_resources;
++    struct wl_list touch_resources;
++    struct compositor_surface *touch_focus;
++    /* Bit n set while Android pointer id n is down. */
++    uint32_t touch_down;
++    /* Number of live wl_touch objects; read from the Android UI thread. */
++    int touch_resource_count;
+     struct compositor_surface *pointer_focus;
+     struct compositor_surface *keyboard_focus;
+     struct compositor_surface *cursor_surface;
+diff --git a/wayland-host/tests/host/test_seat_input.c b/wayland-host/tests/host/test_seat_input.c
+index 1006f99..fb87c6d 100644
+--- a/wayland-host/tests/host/test_seat_input.c
++++ b/wayland-host/tests/host/test_seat_input.c
+@@ -36,6 +36,9 @@ struct client_state {
+     int pointer_leave_seen;
+     int pointer_motion_seen;
+     int pointer_button_seen;
++    struct wl_touch *touch;
++    int touch_down_seen, touch_motion_seen, touch_up_seen, touch_frame_seen, touch_cancel_seen;
++    wl_fixed_t touch_x, touch_y;
+ };
+ 
+ static struct wayland_server *server;
+@@ -108,6 +111,34 @@ static const struct wl_pointer_listener pointer_listener = {
+     .axis_discrete = pointer_axis_discrete,
+ };
+ 
++static void touch_down(void *data, struct wl_touch *touch, uint32_t serial, uint32_t time,
++        struct wl_surface *surface, int32_t id, wl_fixed_t x, wl_fixed_t y) {
++    struct client_state *state = data;
++    assert(surface && id == 0);
++    state->touch_down_seen++;
++    state->touch_x = x;
++    state->touch_y = y;
++}
++static void touch_up(void *data, struct wl_touch *touch, uint32_t serial, uint32_t time, int32_t id) {
++    ((struct client_state *)data)->touch_up_seen++;
++}
++static void touch_motion(void *data, struct wl_touch *touch, uint32_t time, int32_t id,
++        wl_fixed_t x, wl_fixed_t y) {
++    ((struct client_state *)data)->touch_motion_seen++;
++}
++static void touch_frame(void *data, struct wl_touch *touch) {
++    ((struct client_state *)data)->touch_frame_seen++;
++}
++static void touch_cancel(void *data, struct wl_touch *touch) {
++    ((struct client_state *)data)->touch_cancel_seen++;
++}
++static void touch_shape(void *data, struct wl_touch *touch, int32_t id, wl_fixed_t a, wl_fixed_t b) {}
++static void touch_orientation(void *data, struct wl_touch *touch, int32_t id, wl_fixed_t a) {}
++static const struct wl_touch_listener touch_listener = {
++    .down = touch_down, .up = touch_up, .motion = touch_motion, .frame = touch_frame,
++    .cancel = touch_cancel, .shape = touch_shape, .orientation = touch_orientation,
++};
++
+ static void keyboard_keymap(void *data, struct wl_keyboard *keyboard, uint32_t format, int fd, uint32_t size) {
+     (void)keyboard; (void)format;
+     if (fd >= 0) close(fd);
+@@ -151,6 +182,10 @@ static void seat_capabilities(void *data, struct wl_seat *seat, uint32_t capabil
+         state->pointer = wl_seat_get_pointer(seat);
+         wl_pointer_add_listener(state->pointer, &pointer_listener, state);
+     }
++    if ((capabilities & WL_SEAT_CAPABILITY_TOUCH) && !state->touch) {
++        state->touch = wl_seat_get_touch(seat);
++        wl_touch_add_listener(state->touch, &touch_listener, state);
++    }
+     if ((capabilities & WL_SEAT_CAPABILITY_KEYBOARD) && !state->keyboard) {
+         state->keyboard = wl_seat_get_keyboard(seat);
+         wl_keyboard_add_listener(state->keyboard, &keyboard_listener, state);
+@@ -258,6 +293,25 @@ int main(void) {
+     assert(state.pointer_motion_seen > 0);
+     assert(state.pointer_button_seen > 0);
+ 
++    /* Touch: one finger down, drag, lift; then a cancelled one. A second down
++     * for a held id and motion for a lifted id are ignored. */
++    assert(state.touch && trierarch_touch_available(server));
++    trierarch_touch_event(server, TRIERARCH_TOUCH_DOWN, 0, 100.0f, 120.0f, 6);
++    trierarch_touch_event(server, TRIERARCH_TOUCH_DOWN, 0, 100.0f, 120.0f, 6);
++    trierarch_touch_event(server, TRIERARCH_TOUCH_FRAME, 0, 0, 0, 6);
++    trierarch_touch_event(server, TRIERARCH_TOUCH_MOTION, 0, 140.0f, 160.0f, 7);
++    trierarch_touch_event(server, TRIERARCH_TOUCH_UP, 0, 140.0f, 160.0f, 8);
++    trierarch_touch_event(server, TRIERARCH_TOUCH_MOTION, 0, 150.0f, 160.0f, 9);
++    trierarch_touch_event(server, TRIERARCH_TOUCH_DOWN, 0, 100.0f, 120.0f, 10);
++    trierarch_touch_event(server, TRIERARCH_TOUCH_CANCEL, 0, 0, 0, 11);
++    assert(wl_display_roundtrip(state.display) >= 0);
++    assert(state.touch_down_seen == 2);
++    assert(state.touch_motion_seen == 1);
++    assert(state.touch_up_seen == 1);
++    assert(state.touch_frame_seen == 1);
++    assert(state.touch_cancel_seen == 1);
++    assert(state.touch_x > 0 && state.touch_y > 0);
++
+     /* A client may recreate its input objects without changing focus.  The
+      * new resources must receive enter immediately, before any new motion. */
+     int pointer_enters = state.pointer_enter_seen;
+-- 
+2.56.1
+

@@ -72,11 +72,16 @@ val sourceAssetsDirectory = file("src/main/assets")
 val nativeLibraryOverride = providers.gradleProperty("trierarch.nativeLibrary").orNull
     ?.let { rootProject.file(it) }
 
+// Likewise for libtrierarch-wayland-host.so.
+val waylandHostLibraryOverride = providers.gradleProperty("trierarch.waylandHostLibrary").orNull
+    ?.let { rootProject.file(it) }
+
 val extractPrebuiltRuntime by tasks.registering(Sync::class) {
     group = "build"
     description = "Takes native libraries and runtime assets from a release APK."
     val apk = prebuiltRuntimeApk
     val nativeLibrary = nativeLibraryOverride
+    val waylandHostLibrary = waylandHostLibraryOverride
     if (apk != null) {
         from(zipTree(apk)) {
             include("lib/arm64-v8a/**", "assets/**")
@@ -88,6 +93,7 @@ val extractPrebuiltRuntime by tasks.registering(Sync::class) {
                 },
             )
             if (nativeLibrary != null) exclude("lib/arm64-v8a/libtrierarch_native.so")
+            if (waylandHostLibrary != null) exclude("lib/arm64-v8a/libtrierarch-wayland-host.so")
         }
         inputs.file(apk)
     }
@@ -95,6 +101,12 @@ val extractPrebuiltRuntime by tasks.registering(Sync::class) {
         from(nativeLibrary) {
             into("lib/arm64-v8a")
             rename { "libtrierarch_native.so" }
+        }
+    }
+    if (waylandHostLibrary != null) {
+        from(waylandHostLibrary) {
+            into("lib/arm64-v8a")
+            rename { "libtrierarch-wayland-host.so" }
         }
     }
     into(prebuiltRuntimeDirectory)

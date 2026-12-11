@@ -12,6 +12,8 @@ public final class PointerInputRouter {
     private final TouchscreenInputHandler touchscreenHandler;
     private PointerMode mode = PointerMode.TOUCHPAD;
     private final CursorVisibilityController cursorVisibilityController;
+    /** Null when the display host only takes a pointer. */
+    private DirectTouchForwarder directTouch;
 
     public PointerInputRouter(Context context, PointerEventSink sink,
             CursorVisibilityController.Sink cursorSink) {
@@ -22,6 +24,11 @@ public final class PointerInputRouter {
         cursorVisibilityController = new CursorVisibilityController(cursorSink);
     }
 
+    /** Lets touchscreen mode send real touch whenever the guest accepts it. */
+    public void setTouchSink(TouchEventSink touchSink) {
+        directTouch = new DirectTouchForwarder(touchSink);
+    }
+
     public boolean onTouchEvent(View view, MotionEvent event) {
         if (physicalMouseHandler.accepts(event)) {
             cursorVisibilityController.onPhysicalMouseActivity();
@@ -29,6 +36,7 @@ public final class PointerInputRouter {
         }
         if (mode == PointerMode.TOUCHSCREEN) {
             cursorVisibilityController.onTouchscreenActivity();
+            if (directTouch != null && directTouch.onTouchEvent(event)) return true;
             return touchscreenHandler.onTouchEvent(view, event);
         }
         cursorVisibilityController.onTouchActivity();
@@ -67,6 +75,7 @@ public final class PointerInputRouter {
             touchpadHandler.cancel(null);
             cursorVisibilityController.onTouchscreenActivity();
         } else {
+            if (directTouch != null) directTouch.cancel();
             touchscreenHandler.cancel();
             cursorVisibilityController.reset();
         }
@@ -79,6 +88,7 @@ public final class PointerInputRouter {
     public void cancel(View view) {
         touchpadHandler.cancel(view);
         touchscreenHandler.cancel();
+        if (directTouch != null) directTouch.cancel();
         physicalMouseHandler.cancel();
         sink.cancel();
         cursorVisibilityController.reset();
