@@ -2,6 +2,7 @@ package app.trierarch
 
 import android.content.Intent
 import android.content.pm.PackageManager
+import app.trierarch.core.LinkOpenServer
 import android.os.Build
 import android.os.Bundle
 import android.util.Log
@@ -58,8 +59,11 @@ class MainActivity : AppCompatActivity() {
     private var desktopImeMode = DesktopImeMode.OVERLAY
     private var pointerMode = PointerMode.TOUCHPAD
 
+    private val linkOpenServer by lazy { LinkOpenServer(applicationContext) }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        linkOpenServer.start()
         desktopImeMode = DesktopImeMode.from(
             uiPreferences.getString(KEY_DESKTOP_IME_MODE, null),
         )
@@ -475,6 +479,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        linkOpenServer.stop()
         rootKeyboard.stop()
         x11Host.release()
         runtimeControlServer?.close()
