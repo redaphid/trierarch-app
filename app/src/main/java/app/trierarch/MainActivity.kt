@@ -134,6 +134,7 @@ class MainActivity : AppCompatActivity() {
             ),
         )
         runtimeControlServer = RuntimeControlServer(this, core)
+        LinuxService.attach(this, core)
         floatingMenu = FloatingActionMenuView(
             context = this,
             preferences = getSharedPreferences("trierarch-ui", MODE_PRIVATE),
@@ -479,6 +480,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        if (::core.isInitialized) LinuxService.detach(core)
         linkOpenServer.stop()
         rootKeyboard.stop()
         x11Host.release()
@@ -499,7 +501,8 @@ class MainActivity : AppCompatActivity() {
     companion object {
         /** Intent extra naming the profile to open, e.g. from `am start --es profile <id>`. */
         const val EXTRA_PROFILE = "profile"
-        private const val META_DATA_PROFILE = "app.trierarch.profile"
+        /** Activity meta-data naming the profile a launcher entry opens. */
+        const val META_DATA_PROFILE = "app.trierarch.profile"
         private const val TAG = "TrierarchSurface"
         private const val KEY_DESKTOP_IME_MODE = "desktop_ime_mode"
         private const val KEY_POINTER_MODE = "pointer_mode"

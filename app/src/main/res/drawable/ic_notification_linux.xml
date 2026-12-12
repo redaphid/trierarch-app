@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Status-bar icon: the launcher's desktop tiles in one colour. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <group
+        android:scaleX="1.25"
+        android:scaleY="1.25"
+        android:pivotX="54"
+        android:pivotY="54">
+        <path
+            android:fillColor="#FFFFFFFF"
+            android:pathData="M33,32h19a2,2 0,0 1,2 2v40a2,2 0,0 1,-2 2h-19a2,2 0,0 1,-2 -2v-40a2,2 0,0 1,2 -2z" />
+        <path
+            android:fillColor="#FFFFFFFF"
+            android:pathData="M60,32h15a2,2 0,0 1,2 2v16a2,2 0,0 1,-2 2h-15a2,2 0,0 1,-2 -2v-16a2,2 0,0 1,2 -2z" />
+        <path
+            android:fillColor="#FFFFFFFF"
+            android:pathData="M60,56h15a2,2 0,0 1,2 2v16a2,2 0,0 1,-2 2h-15a2,2 0,0 1,-2 -2v-16a2,2 0,0 1,2 -2z" />
+    </group>
+</vector>

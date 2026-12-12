@@ -2,6 +2,13 @@
   <string name="app_name">Trierarch wren</string>
   <string name="hyprland_launcher">Hyprland</string>
   <string name="shell_launcher">Trierarch shell</string>
+  <string name="linux_channel">Linux session</string>
+  <string name="linux_running">Linux running</string>
+  <string name="linux_starting">Linux starting…</string>
+  <string name="linux_stopping">Linux stopping…</string>
+  <string name="linux_stopped">Linux stopped</string>
+  <string name="linux_start">Start</string>
+  <string name="linux_stop">Stop</string>
   <string name="paste_text">Paste</string>
   <string name="copy_text">Copy</string>
   <string name="text_selection_more">More…</string>
