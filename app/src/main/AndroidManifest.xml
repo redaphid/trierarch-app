@@ -27,7 +27,25 @@
 
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
+            <!-- wren: opening the app boots (or shows) the Hyprland desktop.
+                 The "Trierarch shell" entry below opens the plain shell. -->
+            <meta-data
+                android:name="app.trierarch.profile"
+                android:value="trierarch-arch-proot-hyprland" />
         </activity>
+        <!-- The app's own shell, without starting a profile: for recovery
+             when the desktop will not start. -->
+        <activity-alias
+            android:name=".ShellLauncher"
+            android:exported="true"
+            android:label="@string/shell_launcher"
+            android:targetActivity=".MainActivity">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
         <!-- A home-screen entry straight into one profile. Static shortcuts
              would launch with FLAG_ACTIVITY_CLEAR_TASK and destroy the running
              session's activity, so this is an alias instead. -->
