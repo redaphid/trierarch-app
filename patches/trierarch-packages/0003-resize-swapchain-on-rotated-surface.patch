@@ -1,0 +1,54 @@
+From f6546d727e2945c72c3b812eadba9136dc103532 Mon Sep 17 00:00:00 2001
+From: hypnodroid <iam@aaronherres.com>
+Date: Tue, 15 Dec 2026 18:10:27 -0700
+Subject: [PATCH] fix(wayland-host): resize the swapchain when a rotated
+ surface changes size
+
+---
+ wayland-host/src/vulkan_presenter.c | 23 +++++++++++------------
+ 1 file changed, 11 insertions(+), 12 deletions(-)
+
+diff --git a/wayland-host/src/vulkan_presenter.c b/wayland-host/src/vulkan_presenter.c
+index b87b552..dda9903 100644
+--- a/wayland-host/src/vulkan_presenter.c
++++ b/wayland-host/src/vulkan_presenter.c
+@@ -768,7 +768,6 @@ struct trierarch_vulkan_presenter {
+     VkFramebuffer *swap_framebuffers;
+     VkImage *swap_images;
+     uint32_t swap_image_count;
+-    VkExtent2D identity_extent;
+     VkExtent2D display_extent;
+     VkSurfaceTransformFlagBitsKHR current_transform;
+     VkImage composite_image;
+@@ -1196,17 +1195,17 @@ static bool presenter_create_swapchain(trierarch_vulkan_presenter *presenter) {
+         if (display.width > caps.maxImageExtent.width) display.width = caps.maxImageExtent.width;
+         if (display.height > caps.maxImageExtent.height) display.height = caps.maxImageExtent.height;
+     }
+-    if (presenter->identity_extent.width == 0) {
+-        presenter->identity_extent = display;
+-        if (caps.currentTransform & (VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR |
+-                VK_SURFACE_TRANSFORM_ROTATE_270_BIT_KHR)) {
+-            presenter->identity_extent.width = display.height;
+-            presenter->identity_extent.height = display.width;
+-        }
+-    } else if (caps.currentTransform == VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR) {
+-        presenter->identity_extent = display;
+-    }
+-    VkExtent2D extent = presenter->identity_extent;
++    /* Derive the pre-rotation size from the surface every time. Folding,
++     * split screen and freeform resizing change it while the transform stays
++     * rotated; a size cached from the first swapchain gets stretched by
++     * SurfaceFlinger to fill the new window. */
++    VkExtent2D pre_rotation = display;
++    if (caps.currentTransform & (VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR |
++            VK_SURFACE_TRANSFORM_ROTATE_270_BIT_KHR)) {
++        pre_rotation.width = display.height;
++        pre_rotation.height = display.width;
++    }
++    VkExtent2D extent = pre_rotation;
+     presenter->display_extent = display;
+     presenter->current_transform = caps.currentTransform;
+     VkCompositeAlphaFlagBitsKHR composite = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+-- 
+2.56.1
+
