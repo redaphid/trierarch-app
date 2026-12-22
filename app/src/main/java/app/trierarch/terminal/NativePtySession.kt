@@ -134,9 +134,12 @@ class NativePtySession private constructor(
         screenChanged()
     }
 
-    /** Opens the PTY independently of TerminalView layout (needed by X11 sessions). */
+    /**
+     * Opens the PTY independently of TerminalView layout (needed by X11
+     * sessions), or reopens it at the current size after the command exited.
+     */
     fun start() {
-        if (!closed && sessionId == 0L) startNative(INITIAL_ROWS, INITIAL_COLUMNS)
+        if (!closed && sessionId == 0L) startNative(emulator.mRows, emulator.mColumns)
     }
 
     fun isRunning(): Boolean = !closed && sessionId != 0L

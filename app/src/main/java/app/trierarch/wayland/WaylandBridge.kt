@@ -92,6 +92,13 @@ object WaylandBridge {
 
     @JvmStatic fun resetPointer(timeMillis: Int) = nativeResetPointer(timeMillis)
 
+    /** [action] is a [app.trierarch.input.TouchEventSink] constant. */
+    @JvmStatic fun touch(action: Int, id: Int, x: Float, y: Float, timeMillis: Int) =
+        nativeTouch(action, id, x, y, timeMillis)
+
+    /** Whether the guest compositor asked for wl_touch. */
+    @JvmStatic fun hasTouchClient(): Boolean = nativeHasTouchClient()
+
     @JvmStatic fun setKeyboardKey(
         keyCode: Int,
         scanCode: Int,
@@ -147,6 +154,8 @@ object WaylandBridge {
     private external fun nativeSetPointerButton(button: Int, pressed: Boolean, timeMillis: Int)
     private external fun nativeScrollPointer(deltaX: Float, deltaY: Float, source: Int, timeMillis: Int)
     private external fun nativeResetPointer(timeMillis: Int)
+    private external fun nativeTouch(action: Int, id: Int, x: Float, y: Float, timeMillis: Int)
+    private external fun nativeHasTouchClient(): Boolean
     private external fun nativeSetKeyboardKey(
         keyCode: Int,
         scanCode: Int,
