@@ -30,6 +30,8 @@ class JniSessionConfigTest {
 
         val fields = fields(config.toJniConfig())
 
+        assertEquals("proot", fields["engine"])
+        assertEquals("burrow", fields(config.copy(engine = "burrow").toJniConfig())["engine"])
         assertEquals("/rootfs", fields["rootfs"])
         assertEquals("/bin/bash", fields["shell"])
         assertEquals("/wayland", fields["wayland_runtime_directory"])

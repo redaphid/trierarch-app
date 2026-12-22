@@ -27,6 +27,7 @@ data class ProotSessionConfig(
     val launchArgv: List<String>,
     val graphicsEnvironment: List<String>,
     val diagnosticLog: File? = null,
+    val engine: String = ProfileService.ENGINE_PROOT,
 )
 
 data class ChrootSessionConfig(
@@ -96,6 +97,7 @@ internal fun SessionEnvironment.addTo(config: JniSessionConfig) {
 }
 
 internal fun ProotSessionConfig.toJniConfig(): Array<String> = JniSessionConfig().apply {
+    put("engine", engine)
     put("rootfs", rootfs.absolutePath)
     put("shell", shell)
     put("native_library_directory", nativeLibraryDirectory.absolutePath)

@@ -62,6 +62,7 @@ class DefaultTerminalViewModel @JvmOverloads constructor(
         ) { resources ->
             NativePtySession.proot(
                 ProotSessionConfig(
+                    engine = profile.engine,
                     rootfs = profile.rootfs,
                     shell = profile.shell,
                     nativeLibraryDirectory = File(app.applicationInfo.nativeLibraryDir),

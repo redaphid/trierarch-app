@@ -121,6 +121,18 @@ Plasma with VirGL.
 
 Hardware components are covered in [Chapter 4](04-hardware-acceleration.md).
 
+## PRoot engine (wren fork)
+
+```toml
+[proot]
+engine = "burrow"
+```
+
+Only for `runtime = "proot"`. `proot` (the default) traces the guest with
+ptrace. `burrow` emulates the same syscalls inside the guest process, which is
+much cheaper per syscall; it needs Linux 5.10 or later. Both read the same
+rootfs, so switching back is only this field.
+
 ## Audio and compatibility
 
 ```toml

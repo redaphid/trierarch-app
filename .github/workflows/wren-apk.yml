@@ -12,9 +12,33 @@ env:
   # The trierarch-packages commit RUNTIME_APK was built from. Its native
   # libraries (PTY host, Wayland host) are rebuilt with patches/trierarch-packages.
   PACKAGES_COMMIT: a0015e42529727170ed69387de105ff9d759c5c6
+  # The ptrace-free engine ([proot] engine = "burrow"), built from source.
+  BURROW_COMMIT: a41d53cb6e45ae5050e0a3b3e2753b5a413a5cce
 
 jobs:
+  # Burrow on a real arm64 kernel, with the bindings a session gets.
+  burrow:
+    runs-on: ubuntu-24.04-arm
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: RickyTr99/burrow
+          ref: ${{ env.BURROW_COMMIT }}
+          path: burrow
+      - name: Build and test
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq clang lld debootstrap
+          make -C burrow
+          sudo debootstrap --variant=minbase --include=dbus,openssh-server,python3 noble "$RUNNER_TEMP/rootfs"
+          sudo umount "$RUNNER_TEMP/rootfs/proc" "$RUNNER_TEMP/rootfs/sys" 2>/dev/null || true
+          sudo tests/burrow/run.sh burrow/burrow "$RUNNER_TEMP/rootfs"
+
   apk:
+    needs: burrow
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -70,6 +94,17 @@ jobs:
           ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME" ./scripts/build-android.sh
           cp dist/android/arm64-v8a/libtrierarch-wayland-host.so "$RUNNER_TEMP/jni/arm64-v8a/"
 
+      - uses: actions/checkout@v4
+        with:
+          repository: RickyTr99/burrow
+          ref: ${{ env.BURROW_COMMIT }}
+          path: burrow
+
+      - name: Build Burrow
+        run: >
+          make -C burrow OUT="$RUNNER_TEMP/burrow"
+          CC="$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/clang"
+
       - name: Write the signing config
         env:
           KEYSTORE_B64: ${{ secrets.WREN_KEYSTORE_B64 }}
@@ -89,6 +124,7 @@ jobs:
           -Ptrierarch.prebuiltRuntimeApk=runtime/${{ env.RUNTIME_APK }}
           -Ptrierarch.nativeLibrary=${{ runner.temp }}/jni/arm64-v8a/libtrierarch_native.so
           -Ptrierarch.waylandHostLibrary=${{ runner.temp }}/jni/arm64-v8a/libtrierarch-wayland-host.so
+          -Ptrierarch.burrow=${{ runner.temp }}/burrow
           :app:testDebugUnitTest :app:assembleRelease
 
       - name: Publish the APK as a release
