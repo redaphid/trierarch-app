@@ -202,6 +202,10 @@ class ProfileService internal constructor(private val directory: File) {
             }
         }
         launchArgv(parsed)
+        if (parsed.contains("proot.engine")) {
+            require(runtime == RUNTIME_PROOT) { "proot.engine requires runtime '$RUNTIME_PROOT'" }
+        }
+        prootEngine(parsed)
         if (runtime == RUNTIME_PROOT || runtime == RUNTIME_CHROOT) {
             val rootfs = parsed.getString("rootfs")?.trim().orEmpty()
             require(rootfs.isNotEmpty()) {
@@ -256,6 +260,7 @@ class ProfileService internal constructor(private val directory: File) {
             graphics = graphicsProfile(parsed, parsed.getString("display.type")?.trim().orEmpty().ifEmpty { DISPLAY_NONE }),
             compatibility = compatibilityProfile(parsed),
             audioBackend = audioBackend(parsed),
+            engine = prootEngine(parsed),
         )
     }
 
@@ -399,6 +404,15 @@ class ProfileService internal constructor(private val directory: File) {
         return CompatibilityProfile(udevMonitor)
     }
 
+    /** What runs a `proot` profile's rootfs; both read the same one. */
+    private fun prootEngine(parsed: TomlParseResult): String {
+        val engine = parsed.getString("proot.engine")?.trim().orEmpty().ifEmpty { ENGINE_PROOT }
+        require(engine == ENGINE_PROOT || engine == ENGINE_BURROW) {
+            "proot.engine must be '$ENGINE_PROOT' or '$ENGINE_BURROW'"
+        }
+        return engine
+    }
+
     private fun audioBackend(parsed: TomlParseResult): String =
         parsed.getString("audio.backend")?.trim().orEmpty().ifEmpty { AUDIO_OFF }
 
@@ -428,6 +442,7 @@ class ProfileService internal constructor(private val directory: File) {
         val graphics: GraphicsProfile,
         val compatibility: CompatibilityProfile,
         val audioBackend: String,
+        val engine: String = ENGINE_PROOT,
     )
 
     data class ChrootProfile(
@@ -539,6 +554,8 @@ class ProfileService internal constructor(private val directory: File) {
         const val RUNTIME_PROOT = "proot"
         const val RUNTIME_CHROOT = "chroot"
         const val RUNTIME_DROIDSPACES = "droidspaces"
+        const val ENGINE_PROOT = "proot"
+        const val ENGINE_BURROW = "burrow"
         const val DISPLAY_NONE = "none"
         const val DISPLAY_X11 = "x11"
         const val DISPLAY_WAYLAND = "wayland"

@@ -1,0 +1,344 @@
+From a3f0706e4b58df99227b97c7d472a565ef95406f Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 12:02:38 +0000
+Subject: [PATCH] feat(native): start PRoot sessions with Burrow when asked
+
+Burrow (github.com/RickyTr99/burrow, GPL-3.0) shows the guest a rootfs, bindings
+and a fake root as PRoot does, but emulates the syscalls in the guest
+process instead of stopping it with ptrace. ProotSpec gains an engine;
+the JNI key 'engine' is optional and PRoot stays the default.
+
+Both engines get the same bindings, except /proc's refused files, which
+Burrow makes up per read instead of the rootfs's frozen copies.
+---
+ native/src/jni_bridge.rs |   4 +-
+ native/src/lib.rs        |   2 +-
+ native/src/proot/args.rs | 178 ++++++++++++++++++++++++++++++++++-----
+ native/src/proot/mod.rs  |  22 +++++
+ 4 files changed, 185 insertions(+), 21 deletions(-)
+
+diff --git a/native/src/jni_bridge.rs b/native/src/jni_bridge.rs
+index cba812c..b92d3dc 100644
+--- a/native/src/jni_bridge.rs
++++ b/native/src/jni_bridge.rs
+@@ -4,7 +4,7 @@
+ //! and marshals native worker-thread events onto the JVM.
+ 
+ use crate::{
+-    ChrootSpec, DroidspacesSpec, LaunchSpec, ProotSpec, SessionEvents, SessionId, SessionManager,
++    ChrootSpec, DroidspacesSpec, Engine, LaunchSpec, ProotSpec, SessionEvents, SessionId, SessionManager,
+     SessionResult,
+ };
+ use jni::objects::{GlobalRef, JByteArray, JObject, JObjectArray, JString, JValue};
+@@ -94,6 +94,8 @@ pub extern "system" fn Java_app_trierarch_nativebridge_NativePtyBridge_openProot
+     let result = (|| {
+         let mut config = java_config(&mut env, config)?;
+         let spec = ProotSpec {
++            engine: Engine::parse(&config_optional(&mut config, "engine"))
++                .map_err(|error| error.to_string())?,
+             rootfs: PathBuf::from(config_value(&mut config, "rootfs")?),
+             shell: PathBuf::from(config_value(&mut config, "shell")?),
+             native_library_dir: PathBuf::from(config_value(
+diff --git a/native/src/lib.rs b/native/src/lib.rs
+index fb496b5..0f101ad 100644
+--- a/native/src/lib.rs
++++ b/native/src/lib.rs
+@@ -25,5 +25,5 @@ mod pipewire;
+ 
+ pub use chroot::ChrootSpec;
+ pub use droidspaces::DroidspacesSpec;
+-pub use proot::ProotSpec;
++pub use proot::{Engine, ProotSpec};
+ pub use session::{LaunchSpec, SessionEvents, SessionId, SessionManager, SessionResult};
+diff --git a/native/src/proot/args.rs b/native/src/proot/args.rs
+index b6cf400..ff43e9e 100644
+--- a/native/src/proot/args.rs
++++ b/native/src/proot/args.rs
+@@ -3,7 +3,7 @@
+ //! Derived directly from Trierarch-old's `android/proot/args.rs`, with the
+ //! old desktop-only mounts, host services and rootfs installer removed.
+ 
+-use super::ProotSpec;
++use super::{Engine, ProotSpec};
+ use crate::wayland_ime_provider::{GUEST_PROVIDER_DESKTOP_PATH, PROVIDER_DESKTOP_ENTRY};
+ use anyhow::{Context, Result};
+ use std::ffi::CString;
+@@ -30,18 +30,34 @@ const GUEST_KWIN_WAYLAND_WRAPPER_SHIM: &str = "/opt/trierarch/compat/kwin-waylan
+ pub(super) fn build_exec_args(spec: &ProotSpec) -> Result<(Vec<CString>, Vec<CString>)> {
+     let proot = spec.native_library_dir.join("libproot.so");
+     let loader = spec.native_library_dir.join("libproot_loader.so");
+-    validate(spec, &proot, &loader)?;
++    let burrow = spec.native_library_dir.join("libburrow.so");
++    validate(spec)?;
++    let required: &[&std::path::Path] = match spec.engine {
++        Engine::Proot => &[&proot, &loader],
++        Engine::Burrow => &[&burrow],
++    };
++    for path in required {
++        anyhow::ensure!(path.is_file(), "installed runtime is missing: {}", path.display());
++    }
+ 
+     let rootfs = spec.rootfs.display();
+-    let mut argv = vec![
+-        proot.display().to_string(),
+-        "-r".into(),
+-        rootfs.to_string(),
+-        "-L".into(),
+-        "--link2symlink".into(),
+-        "--sysvipc".into(),
+-        "--kill-on-exit".into(),
+-        "--root-id".into(),
++    // Bindings are written once, as PRoot spells them; burrow_argv() respells
++    // them for Burrow. Everything after the guest command's start is left alone.
++    let mut argv = match spec.engine {
++        Engine::Proot => vec![
++            proot.display().to_string(),
++            "-r".into(),
++            rootfs.to_string(),
++            "-L".into(),
++            "--link2symlink".into(),
++            "--sysvipc".into(),
++            "--kill-on-exit".into(),
++            "--root-id".into(),
++        ],
++        // Fake root, link2symlink, SysV IPC and kill-on-exit are always on.
++        Engine::Burrow => vec![burrow.display().to_string(), "-r".into(), rootfs.to_string()],
++    };
++    argv.extend([
+         "--bind=/dev".into(),
+         "--bind=/proc".into(),
+         "--bind=/sys".into(),
+@@ -61,7 +77,7 @@ pub(super) fn build_exec_args(spec: &ProotSpec) -> Result<(Vec<CString>, Vec<CSt
+             "--bind={rootfs}/proc/.sysctl_inotify_max_user_watches:/proc/sys/fs/inotify/max_user_watches"
+         ),
+         format!("--bind={rootfs}/sys/.empty:/sys/fs/selinux"),
+-    ];
++    ]);
+     let adreno_fake_drm = prepare_adreno_fake_drm(spec, &mut argv)?;
+ 
+     let x11 = !spec.x11_socket_directory.as_os_str().is_empty();
+@@ -131,6 +147,9 @@ pub(super) fn build_exec_args(spec: &ProotSpec) -> Result<(Vec<CString>, Vec<CSt
+     if wayland && udev_compatibility {
+         bind_kwin_wayland_wrapper(&mut argv, spec)?;
+     }
++    if spec.engine == Engine::Burrow {
++        argv = burrow_argv(argv);
++    }
+     if wayland && wayland_ime_bridge {
+         let launch = if spec.launch_argv.is_empty() {
+             format!("{} -i", crate::privileged::shell_quote(&spec.shell))
+@@ -188,9 +207,14 @@ pub(super) fn build_exec_args(spec: &ProotSpec) -> Result<(Vec<CString>, Vec<CSt
+         }
+         argv.extend(spec.launch_argv.iter().cloned());
+     }
+-    let mut env = vec![
+-        format!("PROOT_LOADER={}", loader.display()),
+-        format!("PROOT_TMP_DIR={}", spec.cache_dir.display()),
++    let mut env = match spec.engine {
++        Engine::Proot => vec![
++            format!("PROOT_LOADER={}", loader.display()),
++            format!("PROOT_TMP_DIR={}", spec.cache_dir.display()),
++        ],
++        Engine::Burrow => vec![],
++    };
++    env.extend([
+         "HOME=/root".into(),
+         "PS1=[\\u@\\h \\W]\\$ ".into(),
+         "TERM=xterm-256color".into(),
+@@ -199,7 +223,7 @@ pub(super) fn build_exec_args(spec: &ProotSpec) -> Result<(Vec<CString>, Vec<CSt
+         "TMPDIR=/tmp".into(),
+         "USER=root".into(),
+         "LOGNAME=root".into(),
+-    ];
++    ]);
+     if x11 {
+         env.push("DISPLAY=:0".into());
+         env.push("XDG_SESSION_TYPE=x11".into());
+@@ -226,6 +250,29 @@ pub(super) fn build_exec_args(spec: &ProotSpec) -> Result<(Vec<CString>, Vec<CSt
+     Ok((strings(&argv)?, strings(&env)?))
+ }
+ 
++/// `--bind=HOST:GUEST` as Burrow takes it (`-b HOST:GUEST`), and the end of its
++/// options: call it before the guest command is added.
++///
++/// `/proc`'s refused files are left to Burrow, which makes them up per read;
++/// the rootfs's `/proc/.stat` and the others are frozen copies.
++fn burrow_argv(argv: Vec<String>) -> Vec<String> {
++    const MADE_UP: [&str; 5] =
++        ["/proc/loadavg", "/proc/stat", "/proc/uptime", "/proc/version", "/proc/vmstat"];
++    let mut converted = Vec::with_capacity(argv.len() * 2);
++    for argument in argv {
++        let Some(binding) = argument.strip_prefix("--bind=") else {
++            converted.push(argument);
++            continue;
++        };
++        if binding.split_once(':').is_some_and(|(_, guest)| MADE_UP.contains(&guest)) {
++            continue;
++        }
++        converted.extend(["-b".into(), binding.to_owned()]);
++    }
++    converted.push("--".into());
++    converted
++}
++
+ /// Build the synthetic DRM render node that DroidDeck-style nested KWin
+ /// needs on Adreno. PRoot shares Android's /dev, so a real DRM render node is
+ /// unavailable; bind a regular mount point over /dev/dri and the KGSL device
+@@ -417,7 +464,7 @@ fn kwin_wayland_wrapper_script(library: &str) -> String {
+     )
+ }
+ 
+-fn validate(spec: &ProotSpec, proot: &std::path::Path, loader: &std::path::Path) -> Result<()> {
++fn validate(spec: &ProotSpec) -> Result<()> {
+     let guest_shell = spec.shell.to_string_lossy();
+     anyhow::ensure!(
+         spec.shell.is_absolute(),
+@@ -495,8 +542,6 @@ fn validate(spec: &ProotSpec, proot: &std::path::Path, loader: &std::path::Path)
+         spec.rootfs.join("sys/.empty").is_dir(),
+         "rootfs is missing PRoot compatibility directory: sys/.empty"
+     );
+-    anyhow::ensure!(proot.is_file(), "installed libproot.so is missing");
+-    anyhow::ensure!(loader.is_file(), "installed libproot_loader.so is missing");
+     anyhow::ensure!(
+         spec.cache_dir.is_dir(),
+         "PRoot cache directory does not exist"
+@@ -668,6 +713,101 @@ fn strings(values: &[String]) -> Result<Vec<CString>> {
+ mod tests {
+     use super::*;
+ 
++    /// A rootfs and native library directory good enough for validate().
++    fn session(name: &str, engine: Engine, libraries: &[&str]) -> (std::path::PathBuf, ProotSpec) {
++        let base = std::env::temp_dir().join(format!("trierarch-{name}-{}", std::process::id()));
++        let rootfs = base.join("rootfs");
++        let native = base.join("native");
++        for directory in [rootfs.join("bin"), rootfs.join("proc"), rootfs.join("sys/.empty"), native.clone()] {
++            std::fs::create_dir_all(directory).unwrap();
++        }
++        for file in [
++            "bin/bash",
++            "proc/.loadavg",
++            "proc/.stat",
++            "proc/.uptime",
++            "proc/.version",
++            "proc/.vmstat",
++            "proc/.sysctl_entry_cap_last_cap",
++            "proc/.sysctl_inotify_max_user_watches",
++        ] {
++            std::fs::write(rootfs.join(file), []).unwrap();
++        }
++        for library in libraries {
++            std::fs::write(native.join(library), []).unwrap();
++        }
++        let spec = ProotSpec {
++            engine,
++            rootfs,
++            shell: "/bin/bash".into(),
++            native_library_dir: native,
++            cache_dir: base.clone(),
++            x11_socket_directory: Default::default(),
++            wayland_runtime_directory: Default::default(),
++            wayland_ime_bridge: Default::default(),
++            virgl_runtime_directory: Default::default(),
++            pipewire_runtime_directory: Default::default(),
++            udev_compatibility_library: Default::default(),
++            launch_argv: vec!["--bind=not-an-option".into(), "-r".into()],
++            graphics_environment: vec![],
++        };
++        (base, spec)
++    }
++
++    fn text(values: Vec<CString>) -> Vec<String> {
++        values.into_iter().map(|value| value.into_string().unwrap()).collect()
++    }
++
++    #[test]
++    fn proot_keeps_its_options_and_loader() {
++        let (base, spec) = session("engine-proot", Engine::Proot, &["libproot.so", "libproot_loader.so"]);
++        let (argv, env) = build_exec_args(&spec).unwrap();
++        let (argv, env) = (text(argv), text(env));
++        assert!(argv[0].ends_with("/libproot.so"));
++        for option in ["-L", "--link2symlink", "--sysvipc", "--kill-on-exit", "--root-id", "--bind=/dev"] {
++            assert!(argv.iter().any(|value| value == option), "{option} is missing");
++        }
++        assert!(argv.iter().any(|value| value.ends_with("/proc/.stat:/proc/stat")));
++        assert!(env[0].starts_with("PROOT_LOADER="));
++        std::fs::remove_dir_all(base).unwrap();
++    }
++
++    #[test]
++    fn burrow_gets_the_same_bindings_and_only_options_it_knows() {
++        let (base, spec) = session("engine-burrow", Engine::Burrow, &["libburrow.so"]);
++        let (argv, env) = build_exec_args(&spec).unwrap();
++        let (argv, env) = (text(argv), text(env));
++        assert!(argv[0].ends_with("/libburrow.so"));
++        assert_eq!(argv[1], "-r");
++        let end = argv.iter().position(|value| value == "--").unwrap();
++        // Each option takes a value; none is PRoot's.
++        for pair in argv[3..end].chunks(2) {
++            assert_eq!(pair[0], "-b");
++            assert_eq!(pair.len(), 2);
++        }
++        let bindings: Vec<_> = argv[3..end].iter().skip(1).step_by(2).collect();
++        assert!(bindings.iter().any(|value| *value == "/dev"));
++        assert!(bindings.iter().any(|value| *value == "/proc/self/fd:/dev/fd"));
++        assert!(bindings.iter().any(|value| value.ends_with("/tmp:/dev/shm")));
++        assert!(!bindings.iter().any(|value| value.ends_with(":/proc/stat")));
++        // The guest's own arguments are not respelled.
++        assert_eq!(argv[end + 1..], ["--bind=not-an-option", "-r"]);
++        assert!(!env.iter().any(|value| value.starts_with("PROOT_")));
++        assert!(env.contains(&"HOME=/root".to_owned()));
++        std::fs::remove_dir_all(base).unwrap();
++    }
++
++    #[test]
++    fn an_engine_that_is_not_installed_is_refused() {
++        let (base, spec) = session("engine-missing", Engine::Burrow, &["libproot.so", "libproot_loader.so"]);
++        let error = build_exec_args(&spec).unwrap_err().to_string();
++        assert!(error.contains("libburrow.so"), "{error}");
++        assert_eq!(Engine::parse("").unwrap(), Engine::Proot);
++        assert_eq!(Engine::parse("burrow").unwrap(), Engine::Burrow);
++        assert!(Engine::parse("proroot").is_err());
++        std::fs::remove_dir_all(base).unwrap();
++    }
++
+     #[test]
+     fn pipewire_runtime_is_bound_and_exported_to_guest() {
+         let base = std::env::temp_dir().join(format!(
+diff --git a/native/src/proot/mod.rs b/native/src/proot/mod.rs
+index 4bd6ce6..9eb4d70 100644
+--- a/native/src/proot/mod.rs
++++ b/native/src/proot/mod.rs
+@@ -13,8 +13,30 @@ use std::path::PathBuf;
+ 
+ mod args;
+ 
++/// The program that shows the guest its rootfs as `/`.
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub enum Engine {
++    /// Termux PRoot: a ptrace tracer.
++    #[default]
++    Proot,
++    /// Burrow: emulates the same syscalls in the guest process (seccomp, SIGSYS).
++    Burrow,
++}
++
++impl Engine {
++    /// Empty is PRoot, for apps that do not send the key.
++    pub fn parse(name: &str) -> Result<Self> {
++        match name {
++            "" | "proot" => Ok(Self::Proot),
++            "burrow" => Ok(Self::Burrow),
++            other => anyhow::bail!("unknown PRoot engine '{other}'; available: proot, burrow"),
++        }
++    }
++}
++
+ #[derive(Clone, Debug)]
+ pub struct ProotSpec {
++    pub engine: Engine,
+     pub rootfs: PathBuf,
+     /// Absolute path as seen from inside the guest rootfs, e.g. `/bin/bash`.
+     pub shell: PathBuf,
+-- 
+2.43.0
+

@@ -3,6 +3,7 @@ package app.trierarch.core
 import android.content.ContextWrapper
 import java.io.File
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertThrows
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
@@ -26,6 +27,20 @@ class ProotAudioProfileTest {
         val profile = profile(rootfs())
 
         assertEquals(ProfileService.AUDIO_OFF, profileStore().prootProfile(profile).audioBackend)
+    }
+
+    @Test
+    fun engineIsProotUnlessTheProfileNamesBurrow() {
+        val rootfs = rootfs()
+        val store = profileStore()
+        val burrow = profile(rootfs, "[proot]\nengine = \"burrow\"")
+
+        assertEquals(ProfileService.ENGINE_PROOT, store.prootProfile(profile(rootfs)).engine)
+        store.validate(burrow)
+        assertEquals(ProfileService.ENGINE_BURROW, store.prootProfile(burrow).engine)
+        assertThrows(IllegalArgumentException::class.java) {
+            store.validate(profile(rootfs, "[proot]\nengine = \"proroot\""))
+        }
     }
 
     private fun rootfs(): File = temporaryFolder.newFolder("rootfs").apply {

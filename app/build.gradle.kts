@@ -76,12 +76,17 @@ val nativeLibraryOverride = providers.gradleProperty("trierarch.nativeLibrary").
 val waylandHostLibraryOverride = providers.gradleProperty("trierarch.waylandHostLibrary").orNull
     ?.let { rootProject.file(it) }
 
+// Burrow, the ptrace-free engine of `proot` profiles ([proot] engine = "burrow").
+val burrowExecutable = providers.gradleProperty("trierarch.burrow").orNull
+    ?.let { rootProject.file(it) }
+
 val extractPrebuiltRuntime by tasks.registering(Sync::class) {
     group = "build"
     description = "Takes native libraries and runtime assets from a release APK."
     val apk = prebuiltRuntimeApk
     val nativeLibrary = nativeLibraryOverride
     val waylandHostLibrary = waylandHostLibraryOverride
+    val burrow = burrowExecutable
     if (apk != null) {
         from(zipTree(apk)) {
             include("lib/arm64-v8a/**", "assets/**")
@@ -109,12 +114,20 @@ val extractPrebuiltRuntime by tasks.registering(Sync::class) {
             rename { "libtrierarch-wayland-host.so" }
         }
     }
+    if (burrow != null) {
+        // An executable: only lib*.so files are extracted to where apps may exec.
+        from(burrow) {
+            into("lib/arm64-v8a")
+            rename { "libburrow.so" }
+        }
+    }
     into(prebuiltRuntimeDirectory)
     doFirst {
         check(apk?.isFile == true) { "trierarch.prebuiltRuntimeApk is not a file: $apk" }
         check(nativeLibrary == null || nativeLibrary.isFile) {
             "trierarch.nativeLibrary is not a file: $nativeLibrary"
         }
+        check(burrow == null || burrow.isFile) { "trierarch.burrow is not a file: $burrow" }
     }
 }
 
@@ -450,8 +463,8 @@ android {
         applicationId = "app.trierarch.wren"
         minSdk = 24
         targetSdk = 28
-        versionCode = 12
-        versionName = "0.6.1-wren.1"
+        versionCode = 13
+        versionName = "0.6.1-wren.2"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
@@ -526,6 +539,8 @@ android {
     packaging {
         jniLibs {
             useLegacyPackaging = true
+            // Its SIGSYS handler finds its own code at fixed addresses.
+            keepDebugSymbols += "**/libburrow.so"
         }
     }
 }
