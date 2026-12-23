@@ -39,13 +39,13 @@ args=(-r "$rootfs" -b /dev -b /proc -b /sys -b "$rootfs/tmp:/dev/shm"
     -b "$rootfs/proc/.sysctl_inotify_max_user_watches:/proc/sys/fs/inotify/max_user_watches"
     -b "$rootfs/sys/.empty:/sys/fs/selinux" --)
 guest() {
-    sudo -u "$user" env -i HOME=/root PATH=/usr/sbin:/usr/bin:/sbin:/bin TMPDIR=/tmp \
+    timeout "${limit:-60}" sudo -u "$user" env -i HOME=/root PATH=/usr/sbin:/usr/bin:/sbin:/bin TMPDIR=/tmp \
         "$burrow" "${args[@]}" "$@"
 }
 failed=0
 check() { # check NAME EXPECTED COMMAND...
     local name=$1 want=$2 got; shift 2
-    got=$(timeout 60 "$@" 2>&1) || true
+    got=$("$@" 2>&1) || true
     if [ "$got" = "$want" ]; then echo "ok   $name"
     else echo "FAIL $name: wanted '$want', got '$got'"; failed=1; fi
 }
@@ -65,13 +65,14 @@ _, fds, _, _ = socket.recv_fds(b, 1, 1); mmap.mmap(fds[0], 4096)[0:2] = b"ok"
 print(mmap.mmap(fd, 4096)[0:2].decode())'
 check "session bus" ok guest /bin/sh -c \
     'dbus-run-session -- dbus-send --session --print-reply --dest=org.freedesktop.DBus / org.freedesktop.DBus.GetId >/dev/null && echo ok'
-check "exit status" 7 bash -c "$(declare -f guest); $(declare -p args burrow user); guest /bin/sh -c 'exit 7'; echo \$?"
+status() { "$@"; echo $?; }
+check "exit status" 7 status guest /bin/sh -c 'exit 7'
 
 # The way back in, and the way out: SIGTERM to Burrow is what closing a
 # session sends, and what wren-power sends.
-guest /usr/sbin/sshd -D -e -f /etc/ssh/sshd_wren 2>"$work/sshd.log" &
+limit=300 guest /usr/sbin/sshd -D -e -f /etc/ssh/sshd_wren 2>"$work/sshd.log" &
 for _ in $(seq 50); do ss -ltn | grep -q 127.0.0.1:8022 && break; sleep 0.2; done
-check "ssh login" root ssh -p 8022 -i "$work/key" -o BatchMode=yes -o StrictHostKeyChecking=no \
+check "ssh login" root timeout 30 ssh -p 8022 -i "$work/key" -o BatchMode=yes -o StrictHostKeyChecking=no \
     -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR root@127.0.0.1 id -un
 [ $failed = 0 ] || cat "$work/sshd.log"
 pid=$(pgrep -u "$user" -o -f "^$burrow -r")
