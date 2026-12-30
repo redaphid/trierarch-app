@@ -1,0 +1,287 @@
+From 014f21c356e853b8c34ac074698aeeba91333ea1 Mon Sep 17 00:00:00 2001
+From: hypnodroid <iam@aaronherres.com>
+Date: Wed, 30 Dec 2026 07:50:28 -0700
+Subject: [PATCH 06/11] perf(wayland-host): repaint once per refresh instead of
+ 16.7 ms after damage
+
+schedule_repaint() armed a relative 16.67 ms timer after each commit, and
+the frame callback followed the render. A guest that commits 4 ms after its
+callback therefore got a frame every 16.67 + 4 ms plus render time, and
+even the first damage after idle waited a full interval.
+
+Arm the timer for an absolute time, one interval after the refresh that
+last drew. Damage in a refresh that has drawn nothing is drawn at once.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ wayland-host/src/compositor.c                 |  36 +++--
+ wayland-host/src/server_internal.h            |   6 +-
+ wayland-host/tests/host/build_server_test.sh  |   1 +
+ wayland-host/tests/host/run_leaks.sh          |   2 +-
+ wayland-host/tests/host/test_repaint_pacing.c | 123 ++++++++++++++++++
+ 5 files changed, 152 insertions(+), 16 deletions(-)
+ create mode 100644 wayland-host/tests/host/test_repaint_pacing.c
+
+diff --git a/wayland-host/src/compositor.c b/wayland-host/src/compositor.c
+index abe277b..355044a 100644
+--- a/wayland-host/src/compositor.c
++++ b/wayland-host/src/compositor.c
+@@ -17,7 +17,7 @@
+ #include <android/log.h>
+ 
+ #define TRIERARCH_TAG "TrierarchWayland"
+-#define OUTPUT_REPAINT_INTERVAL_NS 16666667L
++#define OUTPUT_REPAINT_INTERVAL_NS 16666667ULL
+ 
+ static int drain_counter_fd(int fd, uint32_t mask, void *data) {
+     (void)mask;
+@@ -27,13 +27,24 @@ static int drain_counter_fd(int fd, uint32_t mask, void *data) {
+     return 0;
+ }
+ 
++static uint64_t monotonic_now_ns(void) {
++    struct timespec now;
++    clock_gettime(CLOCK_MONOTONIC, &now);
++    return (uint64_t)now.tv_sec * 1000000000ULL + (uint64_t)now.tv_nsec;
++}
++
++/* One frame per refresh: a request in a refresh that has shown no frame yet is
++ * due already, so the timer fires on the next dispatch. */
+ static void schedule_repaint(struct wayland_server *server) {
+     if (!server || server->repaint_scheduled || server->repaint_ready ||
+             server->repaint_rendering) return;
+-    const struct itimerspec delay = {
+-        .it_value = { .tv_sec = 0, .tv_nsec = OUTPUT_REPAINT_INTERVAL_NS },
++    const uint64_t due = server->repaint_refresh_ns + OUTPUT_REPAINT_INTERVAL_NS;
++    const struct itimerspec at = {
++        .it_value = { .tv_sec = (time_t)(due / 1000000000ULL),
++                      .tv_nsec = (long)(due % 1000000000ULL) },
+     };
+-    if (server->repaint_fd >= 0 && timerfd_settime(server->repaint_fd, 0, &delay, NULL) == 0) {
++    if (server->repaint_fd >= 0 &&
++            timerfd_settime(server->repaint_fd, TFD_TIMER_ABSTIME, &at, NULL) == 0) {
+         server->repaint_scheduled = true;
+         return;
+     }
+@@ -52,15 +63,9 @@ static int repaint_timer_fired(int fd, uint32_t mask, void *data) {
+     return 0;
+ }
+ 
+-static uint64_t release_now_ns(void) {
+-    struct timespec now;
+-    clock_gettime(CLOCK_MONOTONIC, &now);
+-    return (uint64_t)now.tv_sec * 1000000000ULL + (uint64_t)now.tv_nsec;
+-}
+-
+ static void arm_release_timer(struct wayland_server *server, uint64_t at_ns) {
+     if (!server || server->release_fd < 0) return;
+-    uint64_t now = release_now_ns();
++    uint64_t now = monotonic_now_ns();
+     if (at_ns <= now) at_ns = now + 1000000ULL;
+     uint64_t delay = at_ns - now;
+     const struct itimerspec spec = {
+@@ -79,7 +84,7 @@ static void arm_release_timer(struct wayland_server *server, uint64_t at_ns) {
+ static int release_timer_fired(int fd, uint32_t mask, void *data) {
+     struct wayland_server *server = data;
+     drain_counter_fd(fd, mask, data);
+-    uint64_t next = trierarch_release_ready_releases(release_now_ns());
++    uint64_t next = trierarch_release_ready_releases(monotonic_now_ns());
+     if (next) arm_release_timer(server, next);
+     return 0;
+ }
+@@ -95,7 +100,7 @@ void trierarch_wayland_release_deferred(struct wayland_server *server) {
+     uint64_t interval = server->release_interval_ns;
+     if (pending > TRIERARCH_MAX_DEFERRED_RELEASES) interval = 0;
+     uint64_t next = trierarch_mark_deferred_releases_ready(
+-            release_now_ns(), interval);
++            monotonic_now_ns(), interval);
+     if (!next) return;
+     if (server->release_source) {
+         arm_release_timer(server, next);
+@@ -320,6 +325,11 @@ bool trierarch_wayland_begin_repaint(wayland_server_t *opaque) {
+     server->repaint_needed = false;
+     server->repaint_ready = false;
+     server->repaint_rendering = true;
++    /* Count from when the frame was due, not from when it started, or every
++     * late wakeup would lengthen the cadence. */
++    const uint64_t now = monotonic_now_ns();
++    const uint64_t due = server->repaint_refresh_ns + OUTPUT_REPAINT_INTERVAL_NS;
++    server->repaint_refresh_ns = now - due < OUTPUT_REPAINT_INTERVAL_NS ? due : now;
+     server->perf_repaint_started++;
+     return true;
+ }
+diff --git a/wayland-host/src/server_internal.h b/wayland-host/src/server_internal.h
+index 0b28f15..acefa24 100644
+--- a/wayland-host/src/server_internal.h
++++ b/wayland-host/src/server_internal.h
+@@ -266,12 +266,14 @@ struct wayland_server {
+     struct trierarch_dmabuf_feedback_device *dmabuf_feedback_device;
+     /* Published only after a valid guest device report is registered. */
+     struct wl_global *dmabuf_global;
+-    /* Output repaint state. Requests are coalesced until the next output tick,
+-     * so a burst of commits produces at most one composition. */
++    /* Output repaint state. Requests are coalesced so that each refresh shows
++     * at most one composition. */
+     bool repaint_needed;
+     bool repaint_scheduled;
+     bool repaint_ready;
+     bool repaint_rendering;
++    /* Start of the refresh in which the last frame was drawn. */
++    uint64_t repaint_refresh_ns;
+     /* One-second host-side frame-pipeline counters. */
+     uint64_t perf_last_report_ns;
+     uint64_t perf_dispatch_count;
+diff --git a/wayland-host/tests/host/build_server_test.sh b/wayland-host/tests/host/build_server_test.sh
+index d17eaa4..534af87 100755
+--- a/wayland-host/tests/host/build_server_test.sh
++++ b/wayland-host/tests/host/build_server_test.sh
+@@ -78,3 +78,4 @@ build_and_run test_client_shm test_client_shm.c
+ build_and_run test_dmabuf_feedback test_dmabuf_feedback.c
+ build_and_run test_seat_input test_seat_input.c
+ build_and_run test_aux_protocols test_aux_protocols.c
++build_and_run test_repaint_pacing test_repaint_pacing.c
+diff --git a/wayland-host/tests/host/run_leaks.sh b/wayland-host/tests/host/run_leaks.sh
+index fceb9a5..125f432 100755
+--- a/wayland-host/tests/host/run_leaks.sh
++++ b/wayland-host/tests/host/run_leaks.sh
+@@ -5,7 +5,7 @@ export SANITIZE="${SANITIZE:-address}"
+ export ASAN_OPTIONS="${ASAN_OPTIONS:-detect_leaks=1:abort_on_error=1:print_stacktrace=1}"
+ export LSAN_OPTIONS="${LSAN_OPTIONS:-print_suppressions=1}"
+ 
+-tests="${HOST_TESTS:-${HOST_TEST:-test_server_create test_client_shm test_dmabuf_feedback test_seat_input test_aux_protocols}}"
++tests="${HOST_TESTS:-${HOST_TEST:-test_server_create test_client_shm test_dmabuf_feedback test_seat_input test_aux_protocols test_repaint_pacing}}"
+ for test_name in $tests; do
+     HOST_TEST="$test_name" "$(dirname "${BASH_SOURCE[0]}")/run.sh"
+ done
+diff --git a/wayland-host/tests/host/test_repaint_pacing.c b/wayland-host/tests/host/test_repaint_pacing.c
+new file mode 100644
+index 0000000..9278744
+--- /dev/null
++++ b/wayland-host/tests/host/test_repaint_pacing.c
+@@ -0,0 +1,123 @@
++/* Drives the repaint scheduler on a fake clock.  clock_gettime and
++ * timerfd_settime below replace libc's for the server; a timer that comes due
++ * in fake time is made readable through the real timerfd. */
++#include "compositor.h"
++#include "server_internal.h"
++
++#include <assert.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <sys/syscall.h>
++#include <sys/timerfd.h>
++#include <time.h>
++#include <unistd.h>
++
++#define NEVER UINT64_MAX
++#define MS 1000000ULL
++#define SECOND 1000000000ULL
++#define MAX_FDS 256
++
++static uint64_t now_ns = 1000 * SECOND;
++static uint64_t timer_due[MAX_FDS];
++
++static struct timespec to_timespec(uint64_t ns) {
++    return (struct timespec){ .tv_sec = (time_t)(ns / SECOND), .tv_nsec = (long)(ns % SECOND) };
++}
++
++int clock_gettime(clockid_t clock, struct timespec *out) {
++    (void)clock;
++    *out = to_timespec(now_ns);
++    return 0;
++}
++
++int timerfd_settime(int fd, int flags, const struct itimerspec *spec, struct itimerspec *old) {
++    (void)old;
++    assert(fd >= 0 && fd < MAX_FDS);
++    uint64_t value = (uint64_t)spec->it_value.tv_sec * SECOND + (uint64_t)spec->it_value.tv_nsec;
++    timer_due[fd] = !value ? NEVER : (flags & TFD_TIMER_ABSTIME) ? value : now_ns + value;
++    const struct itimerspec disarm = {0};
++    return (int)syscall(SYS_timerfd_settime, fd, 0, &disarm, NULL);
++}
++
++static void fire_timer(int fd) {
++    timer_due[fd] = NEVER;
++    const struct itimerspec at_once = { .it_value = { .tv_nsec = 1 } };
++    assert(syscall(SYS_timerfd_settime, fd, 0, &at_once, NULL) == 0);
++}
++
++struct run {
++    unsigned int frames;
++    unsigned int wakeups;
++    uint64_t first_frame_ns;
++    uint64_t last_frame_ns;
++    uint64_t longest_gap_ns;
++};
++
++/* A guest that commits work_ns after each frame callback, first at commit_at. */
++static struct run run_guest(struct wayland_server *server, uint64_t commit_at,
++        uint64_t work_ns, uint64_t render_ns, uint64_t duration_ns) {
++    struct run run = {0};
++    const uint64_t end = now_ns + duration_ns;
++    for (;;) {
++        const uint64_t repaint = timer_due[server->repaint_fd];
++        uint64_t next = commit_at < repaint ? commit_at : repaint;
++        if (next > end) break;
++        if (next > now_ns) now_ns = next;
++        if (next == commit_at) {
++            commit_at = NEVER;
++            trierarch_wayland_request_render(server);
++        } else {
++            run.wakeups++;
++            fire_timer(server->repaint_fd);
++            trierarch_wayland_dispatch(server);
++        }
++        if (!trierarch_wayland_begin_repaint(server)) continue;
++        if (!run.frames) run.first_frame_ns = now_ns;
++        else if (now_ns - run.last_frame_ns > run.longest_gap_ns)
++            run.longest_gap_ns = now_ns - run.last_frame_ns;
++        run.last_frame_ns = now_ns;
++        run.frames++;
++        now_ns += render_ns;
++        trierarch_wayland_frame_presented(server, (uint32_t)(now_ns / MS));
++        if (work_ns != NEVER) commit_at = now_ns + work_ns;
++    }
++    now_ns = end;
++    return run;
++}
++
++static void expect_rate(struct run run, uint64_t duration_ns, unsigned int hz) {
++    const unsigned int expected = (unsigned int)(duration_ns * hz / SECOND);
++    printf("%u Hz: %u frames of %u, longest gap %.2f ms\n", hz, run.frames, expected,
++            (double)run.longest_gap_ns / MS);
++    assert(run.frames + 1 >= expected && run.frames <= expected + 1);
++    assert(run.longest_gap_ns <= SECOND / hz + MS / 10);
++}
++
++int main(void) {
++    for (int i = 0; i < MAX_FDS; i++) timer_due[i] = NEVER;
++    char template[] = "/tmp/trierarch-wayland-pacing-XXXXXX";
++    char *runtime_dir = mkdtemp(template);
++    assert(runtime_dir != NULL);
++    struct wayland_server *server = trierarch_wayland_create(runtime_dir, false, 100);
++    assert(server != NULL);
++
++    /* The first damage after idle is drawn at once. */
++    const uint64_t damaged = now_ns + 5 * MS;
++    struct run run = run_guest(server, damaged, NEVER, MS, SECOND);
++    assert(run.frames == 1);
++    assert(run.first_frame_ns == damaged);
++
++    /* A guest that keeps drawing gets every refresh. */
++    run = run_guest(server, now_ns, 4 * MS, MS, 10 * SECOND);
++    expect_rate(run, 10 * SECOND, 60);
++
++    /* Once the guest stops, nothing wakes the host. */
++    run_guest(server, NEVER, NEVER, MS, SECOND);
++    run = run_guest(server, NEVER, NEVER, MS, 60 * SECOND);
++    assert(run.frames == 0 && run.wakeups == 0);
++
++    trierarch_wayland_destroy(server);
++    rmdir(runtime_dir);
++    puts("repaint pacing test passed");
++    return 0;
++}
+-- 
+2.51.0.windows.2
+

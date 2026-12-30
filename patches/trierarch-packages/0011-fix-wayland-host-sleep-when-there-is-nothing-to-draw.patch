@@ -1,0 +1,86 @@
+From 142dbb887ea5fd216d370fc4e2764a68c22f0c39 Mon Sep 17 00:00:00 2001
+From: hypnodroid <iam@aaronherres.com>
+Date: Wed, 30 Dec 2026 07:59:46 -0700
+Subject: [PATCH 11/11] fix(wayland-host): sleep when there is nothing to draw
+
+With no usable guest surface, before the desktop starts or after it exits,
+the renderer reported a failed frame. Failed frames are drawn again at the
+next refresh, so the host woke at the panel's rate for as long as the
+screen stayed empty. A guest that has something to show commits it, and a
+commit asks for a repaint.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ wayland-host/src/compositor.c                 |  4 ++++
+ wayland-host/src/compositor.h                 |  2 ++
+ wayland-host/src/renderer.c                   |  3 ++-
+ wayland-host/tests/host/test_repaint_pacing.c | 11 +++++++++++
+ 4 files changed, 19 insertions(+), 1 deletion(-)
+
+diff --git a/wayland-host/src/compositor.c b/wayland-host/src/compositor.c
+index 7baf378..bbccea8 100644
+--- a/wayland-host/src/compositor.c
++++ b/wayland-host/src/compositor.c
+@@ -334,6 +334,10 @@ void trierarch_wayland_repaint_failed(wayland_server_t *opaque) {
+     schedule_repaint(server);
+ }
+ 
++void trierarch_wayland_repaint_skipped(wayland_server_t *server) {
++    server->repaint_rendering = false;
++}
++
+ void trierarch_wayland_frame_presented(struct wayland_server *server, uint32_t time_ms) {
+     if (!server) return;
+     struct compositor_surface *surface;
+diff --git a/wayland-host/src/compositor.h b/wayland-host/src/compositor.h
+index f28f52a..c302d97 100644
+--- a/wayland-host/src/compositor.h
++++ b/wayland-host/src/compositor.h
+@@ -17,6 +17,8 @@ void trierarch_wayland_flush(wayland_server_t *server);
+ void trierarch_wayland_wake(wayland_server_t *server);
+ bool trierarch_wayland_begin_repaint(wayland_server_t *server);
+ void trierarch_wayland_repaint_failed(wayland_server_t *server);
++/* There is nothing to draw until a guest commits, which asks for a repaint. */
++void trierarch_wayland_repaint_skipped(wayland_server_t *server);
+ void trierarch_wayland_request_render(wayland_server_t *server);
+ void trierarch_wayland_set_output_size(wayland_server_t *server, int width, int height);
+ void trierarch_wayland_set_refresh_period(wayland_server_t *server, uint64_t period_ns);
+diff --git a/wayland-host/src/renderer.c b/wayland-host/src/renderer.c
+index 3727f29..c77e20a 100644
+--- a/wayland-host/src/renderer.c
++++ b/wayland-host/src/renderer.c
+@@ -1022,7 +1022,8 @@ bool trierarch_renderer_render(struct renderer_context *renderer,
+                 LOGI("Vulkan scene has no usable surface: roots=%d draws=%d shm=%d",
+                         roots, scene_count, scene_has_shm ? 1 : 0);
+             }
+-            return false;
++            trierarch_wayland_repaint_skipped(server);
++            return true;
+         }
+         static int64_t last_scene_log;
+         int64_t now = monotonic_ns();
+diff --git a/wayland-host/tests/host/test_repaint_pacing.c b/wayland-host/tests/host/test_repaint_pacing.c
+index fdf5e28..2937770 100644
+--- a/wayland-host/tests/host/test_repaint_pacing.c
++++ b/wayland-host/tests/host/test_repaint_pacing.c
+@@ -175,6 +175,17 @@ int main(void) {
+     run = run_guest(server, NEVER, NEVER, MS, 60 * SECOND);
+     assert(run.frames == 0 && run.wakeups == 0);
+ 
++    /* Nor does a request that found nothing to draw; the next one is drawn. */
++    trierarch_wayland_request_render(server);
++    fire_timer(server->repaint_fd);
++    trierarch_wayland_dispatch(server);
++    assert(trierarch_wayland_begin_repaint(server));
++    trierarch_wayland_repaint_skipped(server);
++    run = run_guest(server, NEVER, NEVER, MS, 60 * SECOND);
++    assert(run.frames == 0 && run.wakeups == 0);
++    run = run_guest(server, now_ns, NEVER, MS, SECOND);
++    assert(run.frames == 1);
++
+     trierarch_wayland_destroy(server);
+     rmdir(runtime_dir);
+     puts("repaint pacing test passed");
+-- 
+2.51.0.windows.2
+
