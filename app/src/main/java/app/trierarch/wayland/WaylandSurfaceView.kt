@@ -183,15 +183,16 @@ class WaylandSurfaceView(
 
     /**
      * Android otherwise guesses a rate from the frames it sees, and a guest that
-     * follows the panel at 60 Hz gives it no reason to leave 60 Hz. Only rates
-     * the panel can switch to without a visible interruption count. The host
-     * asks for it while something moves, so that an idle panel can slow down.
+     * follows the panel at 60 Hz gives it no reason to leave 60 Hz. The host
+     * asks for the highest while something moves, so that an idle panel can slow down.
      */
     private fun updateAnimationFrameRate() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return
-        val current = display?.mode ?: return
-        val highest = maxOf(current.refreshRate, current.alternativeRefreshRates.maxOrNull() ?: 0f)
-        WaylandBridge.setFrameRate(highest)
+        val display = display ?: return
+        val current = display.mode.toPanelMode()
+        val rate = highestSeamlessRate(current, display.supportedModes.map { it.toPanelMode() })
+        Log.i(TAG, "animation frame rate $rate from $current")
+        WaylandBridge.setFrameRate(rate)
     }
 
     private fun Long.toWaylandTime(): Int = (this and 0x7fff_ffffL).toInt()
