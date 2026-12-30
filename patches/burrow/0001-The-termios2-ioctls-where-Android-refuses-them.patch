@@ -1,0 +1,95 @@
+From a45485d0d7b0d3e976d4f10039506b725d10025b Mon Sep 17 00:00:00 2001
+From: hypnodroid <iam@aaronherres.com>
+Date: Tue, 29 Dec 2026 19:37:40 -0700
+Subject: [PATCH] The termios2 ioctls, where Android refuses them
+
+Android's SELinux answers EACCES to TCGETS2 and TCSETS*2 on an app's
+terminals. glibc 2.42 and later uses no others for tcgetattr() and
+isatty(), so every guest terminal looked like no terminal: kitty could not
+start its shell. Try the real call, then the older ioctl.
+
+Same problem as RickyTr99/burrow#3, closed unmerged.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/trap.c | 41 ++++++++++++++++++++++++++++++++++++++---
+ 1 file changed, 38 insertions(+), 3 deletions(-)
+
+diff --git a/src/trap.c b/src/trap.c
+index 805883c..03903a9 100644
+--- a/src/trap.c
++++ b/src/trap.c
+@@ -50,6 +50,11 @@ struct sock_filter {
+ #define RET_ERRNO 0x00050000u
+ #define AUDIT_ARCH_AARCH64 0xc00000b7u
+ #define DRM_IOCTL_VERSION 0xc0406400u
++#define TCGETS 0x5401u
++#define TCGETS2 0x802c542au
++#define TCSETS2 0x402c542bu
++#define TCSETSW2 0x402c542cu
++#define TCSETSF2 0x402c542du
+ #define EXEC_STACK 0x01000007u /* PROT_READ | PROT_WRITE | PROT_EXEC | PROT_GROWSDOWN */
+ #define N_TRAPPED (sizeof(trapped) / sizeof(*trapped))
+ #define TO_TRAP 0xff /* a jump to the trap, its distance set once the trap is placed */
+@@ -65,10 +70,15 @@ long install_filter(void) {
+     f[i++] = (struct sock_filter){JEQ, 1, 0, AUDIT_ARCH_AARCH64};
+     f[i++] = (struct sock_filter){RET, 0, 0, RET_ALLOW};
+     f[i++] = (struct sock_filter){LD_ABS, 0, 0, 0}; /* nr */
+-    /* ioctl(DRM_IOCTL_VERSION) only: the render node is KGSL, see do_drm_version(). */
+-    f[i++] = (struct sock_filter){JEQ, 0, 3, NR_ioctl};
++    /* ioctl() of a DRM version (the render node is KGSL, see do_drm_version())
++     * and of a termios2 (see do_termios2()) only. */
++    f[i++] = (struct sock_filter){JEQ, 0, 7, NR_ioctl};
+     f[i++] = (struct sock_filter){LD_ABS, 0, 0, 24}; /* args[1], low half */
+     f[i++] = (struct sock_filter){JEQ, TO_TRAP, 0, DRM_IOCTL_VERSION};
++    f[i++] = (struct sock_filter){JEQ, TO_TRAP, 0, TCGETS2};
++    f[i++] = (struct sock_filter){JEQ, TO_TRAP, 0, TCSETS2};
++    f[i++] = (struct sock_filter){JEQ, TO_TRAP, 0, TCSETSW2};
++    f[i++] = (struct sock_filter){JEQ, TO_TRAP, 0, TCSETSF2};
+     f[i++] = (struct sock_filter){RET, 0, 0, RET_ALLOW};
+     /* lseek(fd, 0, SEEK_SET) only: made-up /proc files read again (proc_rewind()). */
+     f[i++] = (struct sock_filter){JEQ, 0, 5, NR_lseek};
+@@ -767,6 +777,31 @@ static long do_drm_version(const uint64_t* x) {
+     return 0;
+ }
+ 
++/* The speed a termios' c_cflag bits (CBAUD) stand for. */
++static uint32_t baud(uint32_t bits) {
++    static const uint32_t low[] = {0, 50, 75, 110, 134, 150, 200, 300, 600, 1200, 1800, 2400, 4800, 9600, 19200, 38400};
++    static const uint32_t high[] = {38400 /* BOTHER: the speed itself is out of reach */, 57600, 115200, 230400, 460800,
++        500000, 576000, 921600, 1000000, 1152000, 1500000, 2000000, 2500000, 3000000, 3500000, 4000000};
++    return (bits & 0x1000 ? high : low)[bits & 0xf];
++}
++
++/* The termios2 ioctls: Android's SELinux refuses them on an app's terminals
++ * (EACCES) and allows the older ones. glibc 2.42 and later knows no others, so
++ * tcgetattr() and isatty() would fail on every terminal. A struct termios2 is
++ * a struct termios (36 bytes) and the two speeds, which c_cflag gives as well. */
++static long do_termios2(const uint64_t* x) {
++    long r = sys(NR_ioctl, x[0], x[1], x[2], 0);
++    if (r != -EACCES) return r;
++    uint32_t request = (uint32_t) x[1];
++    r = sys(NR_ioctl, x[0], TCGETS + (request & 0xff) - (TCGETS2 & 0xff), x[2], 0);
++    if (r < 0 || request != TCGETS2) return r;
++    uint32_t* t = (uint32_t*) x[2];
++    uint32_t cflag = t[2], in = cflag >> 16 & 0x100f;
++    t[10] = baud(cflag & 0x100f);
++    t[9] = in ? baud(in) : t[10];
++    return 0;
++}
++
+ /* -- execve ------------------------------------------------------------------------------ */
+ 
+ static void* map(long size) {
+@@ -1364,7 +1399,7 @@ static long emulate(long nr, const uint64_t* x) {
+     case NR_getsockname:
+     case NR_getpeername: return do_sockname(nr, (long) x[0], (char*) x[1], (uint32_t*) x[2]);
+     case NR_getsockopt: return do_peercred(x);
+-    case NR_ioctl: return do_drm_version(x);
++    case NR_ioctl: return (uint32_t) x[1] == DRM_IOCTL_VERSION ? do_drm_version(x) : do_termios2(x);
+     case NR_shmget:
+     case NR_shmctl:
+     case NR_shmat:
+-- 
+2.51.0.windows.2
+
