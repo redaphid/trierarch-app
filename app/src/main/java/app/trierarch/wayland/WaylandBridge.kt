@@ -67,10 +67,12 @@ object WaylandBridge {
         nativeAttachSurface(surface)
     }
 
-    /** Forget a Surface that is no longer valid, without touching the host. */
+    /** Stops drawing. The host sleeps until the next [attachSurface]. */
     @JvmStatic
     fun detachSurface(surface: Surface) {
-        if (lastSurface === surface) lastSurface = null
+        if (lastSurface !== surface) return
+        lastSurface = null
+        nativeAttachSurface(null)
     }
 
     @JvmStatic
@@ -147,7 +149,7 @@ object WaylandBridge {
         desktopScalePercent: Int,
     ): Boolean
     private external fun nativeStop()
-    private external fun nativeAttachSurface(surface: Surface)
+    private external fun nativeAttachSurface(surface: Surface?)
     private external fun nativeSetOutputSize(width: Int, height: Int)
     private external fun nativeMovePointerAbsolute(x: Float, y: Float, timeMillis: Int)
     private external fun nativeMovePointerRelative(deltaX: Float, deltaY: Float, timeMillis: Int)
