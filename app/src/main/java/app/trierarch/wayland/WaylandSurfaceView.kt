@@ -3,7 +3,6 @@ package app.trierarch.wayland
 import android.content.Context
 import android.hardware.display.DisplayManager
 import android.os.Build
-import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.MotionEvent
@@ -58,7 +57,7 @@ class WaylandSurfaceView(
         override fun onDisplayAdded(displayId: Int) = Unit
         override fun onDisplayRemoved(displayId: Int) = Unit
         override fun onDisplayChanged(displayId: Int) {
-            if (displayId == display?.displayId) requestHighestFrameRate()
+            if (displayId == display?.displayId) updateAnimationFrameRate()
         }
     }
 
@@ -85,7 +84,7 @@ class WaylandSurfaceView(
     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
         Log.i(TAG, "surfaceChanged surface=${holder.surface.hashCode()} ${width}x$height format=$format valid=${holder.surface.isValid}")
         updateOutputSize(width, height)
-        requestHighestFrameRate()
+        updateAnimationFrameRate()
     }
 
     override fun surfaceDestroyed(holder: SurfaceHolder) {
@@ -151,6 +150,7 @@ class WaylandSurfaceView(
         Log.i(TAG, "attachHostSurface surface=${surface.hashCode()} frame=${holder.surfaceFrame.width()}x${holder.surfaceFrame.height()}")
         VulkanRuntime.ensureConfigured(context)
         WaylandBridge.attachSurface(surface)
+        updateAnimationFrameRate()
         updateOutputSize(holder.surfaceFrame.width(), holder.surfaceFrame.height())
     }
 
@@ -184,13 +184,14 @@ class WaylandSurfaceView(
     /**
      * Android otherwise guesses a rate from the frames it sees, and a guest that
      * follows the panel at 60 Hz gives it no reason to leave 60 Hz. Only rates
-     * the panel can switch to without a visible interruption count.
+     * the panel can switch to without a visible interruption count. The host
+     * asks for it while something moves, so that an idle panel can slow down.
      */
-    private fun requestHighestFrameRate() {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S || !holder.surface.isValid) return
+    private fun updateAnimationFrameRate() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return
         val current = display?.mode ?: return
         val highest = maxOf(current.refreshRate, current.alternativeRefreshRates.maxOrNull() ?: 0f)
-        holder.surface.setFrameRate(highest, Surface.FRAME_RATE_COMPATIBILITY_DEFAULT)
+        WaylandBridge.setFrameRate(highest)
     }
 
     private fun Long.toWaylandTime(): Int = (this and 0x7fff_ffffL).toInt()
