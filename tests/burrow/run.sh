@@ -7,6 +7,7 @@
 set -euo pipefail
 burrow=$(realpath "$1") rootfs=$(realpath "$2")
 user=${SUDO_USER:?run with sudo from an ordinary user}
+here=$(dirname "$(realpath "$0")")
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
@@ -30,6 +31,7 @@ install -m 600 "$work/key.pub" "$rootfs/root/.ssh/authorized_keys"
 printf 'Port 8022\nListenAddress 127.0.0.1\nUsePAM no\nPasswordAuthentication no\nPidFile none\n' \
     >"$rootfs/etc/ssh/sshd_wren"
 chroot "$rootfs" ssh-keygen -A >/dev/null
+cp "$here/refuse-termios2.py" "$work/"
 chown -hR "$user" "$rootfs" "$work"
 
 args=(-r "$rootfs" -b /dev -b /proc -b /sys -b "$rootfs/tmp:/dev/shm"
@@ -40,7 +42,7 @@ args=(-r "$rootfs" -b /dev -b /proc -b /sys -b "$rootfs/tmp:/dev/shm"
     -b "$rootfs/sys/.empty:/sys/fs/selinux" --)
 guest() {
     timeout "${limit:-60}" sudo -u "$user" env -i HOME=/root PATH=/usr/sbin:/usr/bin:/sbin:/bin TMPDIR=/tmp \
-        "$burrow" "${args[@]}" "$@"
+        ${before[@]+"${before[@]}"} "$burrow" "${args[@]}" "$@"
 }
 failed=0
 check() { # check NAME EXPECTED COMMAND...
@@ -65,6 +67,20 @@ _, fds, _, _ = socket.recv_fds(b, 1, 1); mmap.mmap(fds[0], 4096)[0:2] = b"ok"
 print(mmap.mmap(fd, 4096)[0:2].decode())'
 check "session bus" ok guest /bin/sh -c \
     'dbus-run-session -- dbus-send --session --print-reply --dest=org.freedesktop.DBus / org.freedesktop.DBus.GetId >/dev/null && echo ok'
+# As on Android, where glibc 2.42 and later finds no terminal without this.
+before=(/usr/bin/python3 "$work/refuse-termios2.py")
+check "termios2 where it is refused" "ok" guest /usr/bin/python3 -c '
+import fcntl, os, struct
+m, s = os.openpty()
+GET2, SET2, ECHO = 0x802c542a, (0x402c542b, 0x402c542c, 0x402c542d), 8
+def get():
+    b = bytearray(44); fcntl.ioctl(s, GET2, b); return b
+for request in SET2:
+    b = get(); old = b[12]; b[12] ^= ECHO; fcntl.ioctl(s, request, b)
+    assert get()[12] == old ^ ECHO, hex(request)
+assert struct.unpack("2I", get()[36:]) == (38400, 38400), get()
+print("ok")'
+before=()
 status() { "$@"; echo $?; }
 check "exit status" 7 status guest /bin/sh -c 'exit 7'
 

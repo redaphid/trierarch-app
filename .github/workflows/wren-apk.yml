@@ -12,7 +12,8 @@ env:
   # The trierarch-packages commit RUNTIME_APK was built from. Its native
   # libraries (PTY host, Wayland host) are rebuilt with patches/trierarch-packages.
   PACKAGES_COMMIT: a0015e42529727170ed69387de105ff9d759c5c6
-  # The ptrace-free engine ([proot] engine = "burrow"), built from source.
+  # The ptrace-free engine ([proot] engine = "burrow"), built from source
+  # with patches/burrow.
   BURROW_COMMIT: a41d53cb6e45ae5050e0a3b3e2753b5a413a5cce
 
 jobs:
@@ -28,6 +29,11 @@ jobs:
           repository: RickyTr99/burrow
           ref: ${{ env.BURROW_COMMIT }}
           path: burrow
+
+      - name: Patch Burrow
+        working-directory: burrow
+        run: git -c user.name=ci -c user.email=ci@localhost am ../patches/burrow/*.patch
+
       - name: Build and test
         run: |
           sudo apt-get update -q
@@ -100,6 +106,10 @@ jobs:
           ref: ${{ env.BURROW_COMMIT }}
           path: burrow
 
+      - name: Patch Burrow
+        working-directory: burrow
+        run: git -c user.name=ci -c user.email=ci@localhost am ../patches/burrow/*.patch
+
       - name: Build Burrow
         run: >
           make -C burrow OUT="$RUNNER_TEMP/burrow"
@@ -131,7 +141,7 @@ jobs:
         if: github.ref == 'refs/heads/wren'
         env:
           GH_TOKEN: ${{ github.token }}
-          NOTES: "Branch wren at ${{ github.sha }}, on upstream ${{ env.RUNTIME_TAG }} with patches/trierarch-packages. Install: adb install -r trierarch-wren.apk"
+          NOTES: "Branch wren at ${{ github.sha }}, on upstream ${{ env.RUNTIME_TAG }} with patches/. Install: adb install -r trierarch-wren.apk"
         run: |
           cp app/build/outputs/apk/release/app-release.apk trierarch-wren.apk
           gh release create "wren-$GITHUB_RUN_NUMBER" trierarch-wren.apk --target "$GITHUB_SHA" --title "Trierarch wren build $GITHUB_RUN_NUMBER" --notes "$NOTES"
