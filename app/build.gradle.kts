@@ -76,6 +76,10 @@ val nativeLibraryOverride = providers.gradleProperty("trierarch.nativeLibrary").
 val waylandHostLibraryOverride = providers.gradleProperty("trierarch.waylandHostLibrary").orNull
     ?.let { rootProject.file(it) }
 
+// The CI run number, which also names the GitHub release (wren-N): the app says
+// which release it is, and each one installs over the last.
+val wrenBuild = providers.environmentVariable("GITHUB_RUN_NUMBER").orNull?.toInt()
+
 // Burrow, the ptrace-free engine of `proot` profiles ([proot] engine = "burrow").
 val burrowExecutable = providers.gradleProperty("trierarch.burrow").orNull
     ?.let { rootProject.file(it) }
@@ -463,8 +467,8 @@ android {
         applicationId = "app.trierarch.wren"
         minSdk = 24
         targetSdk = 28
-        versionCode = 14
-        versionName = "0.6.1-wren.3"
+        versionCode = wrenBuild ?: 1
+        versionName = "0.6.1-wren.${wrenBuild ?: "dev"}"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
