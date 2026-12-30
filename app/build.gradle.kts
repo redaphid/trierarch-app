@@ -463,8 +463,8 @@ android {
         applicationId = "app.trierarch.wren"
         minSdk = 24
         targetSdk = 28
-        versionCode = 13
-        versionName = "0.6.1-wren.2"
+        versionCode = 14
+        versionName = "0.6.1-wren.3"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
