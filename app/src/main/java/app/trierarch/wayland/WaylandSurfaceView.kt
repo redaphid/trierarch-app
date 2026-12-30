@@ -183,16 +183,13 @@ class WaylandSurfaceView(
 
     /**
      * Android otherwise guesses a rate from the frames it sees, and a guest that
-     * follows the panel at 60 Hz gives it no reason to leave 60 Hz.
+     * follows the panel at 60 Hz gives it no reason to leave 60 Hz. Only rates
+     * the panel can switch to without a visible interruption count.
      */
     private fun requestHighestFrameRate() {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R || !holder.surface.isValid) return
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S || !holder.surface.isValid) return
         val current = display?.mode ?: return
-        val highest = display.supportedModes
-            .filter {
-                it.physicalWidth == current.physicalWidth && it.physicalHeight == current.physicalHeight
-            }
-            .maxOfOrNull { it.refreshRate } ?: return
+        val highest = maxOf(current.refreshRate, current.alternativeRefreshRates.maxOrNull() ?: 0f)
         holder.surface.setFrameRate(highest, Surface.FRAME_RATE_COMPATIBILITY_DEFAULT)
     }
 
