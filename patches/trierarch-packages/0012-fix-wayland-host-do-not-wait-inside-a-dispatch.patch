@@ -1,0 +1,216 @@
+From 711e578d4b8916b413d292fcf83aadf72a40e1a1 Mon Sep 17 00:00:00 2001
+From: hypnodroid <iam@aaronherres.com>
+Date: Wed, 30 Dec 2026 08:22:09 -0700
+Subject: [PATCH] fix(wayland-host): do not wait inside a dispatch
+
+When the dispatch thread is held up, the 100 ms fallback timer and a late
+vsync can be ready in the same poll. The looper runs the vsync callback
+first, which disarms the timer, and then reports the Wayland fd as ready.
+wl_event_loop_dispatch(-1) found nothing and slept with a frame due, until
+some other event came: 670 to 870 ms in 8 of 8 forced cases.
+
+The looper has already waited, so dispatch what is there and return. The
+host tests relied on the dispatch blocking and now wait on the event fd.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01BkVxNRLzGqcEYFeGH15ecY
+---
+ wayland-host/src/compositor.c                  |  5 ++++-
+ wayland-host/src/compositor.h                  |  2 +-
+ wayland-host/tests/host/event_loop.h           | 15 +++++++++++++++
+ wayland-host/tests/host/test_aux_protocols.c   |  3 ++-
+ wayland-host/tests/host/test_client_shm.c      |  3 ++-
+ wayland-host/tests/host/test_dmabuf_feedback.c |  3 ++-
+ wayland-host/tests/host/test_repaint_pacing.c  | 14 ++++++++++++++
+ wayland-host/tests/host/test_seat_input.c      |  3 ++-
+ wayland-host/tests/host/test_server_create.c   |  3 ++-
+ 9 files changed, 44 insertions(+), 7 deletions(-)
+ create mode 100644 wayland-host/tests/host/event_loop.h
+
+diff --git a/wayland-host/src/compositor.c b/wayland-host/src/compositor.c
+index bbccea8..23615d3 100644
+--- a/wayland-host/src/compositor.c
++++ b/wayland-host/src/compositor.c
+@@ -263,7 +263,10 @@ void trierarch_wayland_dispatch(wayland_server_t *server) {
+     struct timespec before, after;
+     clock_gettime(CLOCK_MONOTONIC, &before);
+     errno = 0;
+-    int dispatch_result = wl_event_loop_dispatch(server->event_loop, -1);
++    /* The caller has done the waiting.  A vsync handled since then may have
++     * disarmed the timer that made the fd readable; blocking here would hold
++     * up the frame it asked for. */
++    int dispatch_result = wl_event_loop_dispatch(server->event_loop, 0);
+     if (dispatch_result < 0) {
+         __android_log_print(ANDROID_LOG_ERROR, TRIERARCH_TAG,
+                 "wayland dispatch failed: result=%d errno=%d (%s)",
+diff --git a/wayland-host/src/compositor.h b/wayland-host/src/compositor.h
+index c302d97..c6b427f 100644
+--- a/wayland-host/src/compositor.h
++++ b/wayland-host/src/compositor.h
+@@ -10,7 +10,7 @@ wayland_server_t *trierarch_wayland_create(const char *runtime_dir, bool dmabuf_
+         int desktop_scale_percent);
+ void trierarch_wayland_destroy(wayland_server_t *server);
+ void trierarch_wayland_dispatch(wayland_server_t *server);
+-/* For a caller with an event loop of its own: dispatch when this fd is readable,
++/* trierarch_wayland_dispatch() does not wait: call it when this fd is readable,
+  * and flush before sleeping. */
+ int trierarch_wayland_event_fd(wayland_server_t *server);
+ void trierarch_wayland_flush(wayland_server_t *server);
+diff --git a/wayland-host/tests/host/event_loop.h b/wayland-host/tests/host/event_loop.h
+new file mode 100644
+index 0000000..7e6d8c1
+--- /dev/null
++++ b/wayland-host/tests/host/event_loop.h
+@@ -0,0 +1,15 @@
++#ifndef TRIERARCH_TEST_EVENT_LOOP_H
++#define TRIERARCH_TEST_EVENT_LOOP_H
++
++#include "compositor.h"
++
++#include <poll.h>
++
++/* What the app's looper does around a dispatch. */
++static inline void wait_and_dispatch(wayland_server_t *server) {
++    trierarch_wayland_flush(server);
++    struct pollfd events = { .fd = trierarch_wayland_event_fd(server), .events = POLLIN };
++    if (poll(&events, 1, -1) == 1) trierarch_wayland_dispatch(server);
++}
++
++#endif
+diff --git a/wayland-host/tests/host/test_aux_protocols.c b/wayland-host/tests/host/test_aux_protocols.c
+index 2651e04..9378bb4 100644
+--- a/wayland-host/tests/host/test_aux_protocols.c
++++ b/wayland-host/tests/host/test_aux_protocols.c
+@@ -1,4 +1,5 @@
+ #include "compositor.h"
++#include "event_loop.h"
+ 
+ #include <assert.h>
+ #include <pthread.h>
+@@ -33,7 +34,7 @@ static volatile int stop_server;
+ 
+ static void *server_thread(void *unused) {
+     (void)unused;
+-    while (!stop_server) trierarch_wayland_dispatch(server);
++    while (!stop_server) wait_and_dispatch(server);
+     return NULL;
+ }
+ 
+diff --git a/wayland-host/tests/host/test_client_shm.c b/wayland-host/tests/host/test_client_shm.c
+index 0cdfb30..8a47413 100644
+--- a/wayland-host/tests/host/test_client_shm.c
++++ b/wayland-host/tests/host/test_client_shm.c
+@@ -1,4 +1,5 @@
+ #include "compositor.h"
++#include "event_loop.h"
+ #include "server_internal.h"
+ 
+ #include <assert.h>
+@@ -43,7 +44,7 @@ static volatile int stop_server;
+ 
+ static void *server_thread(void *unused) {
+     (void)unused;
+-    while (!stop_server) trierarch_wayland_dispatch(server);
++    while (!stop_server) wait_and_dispatch(server);
+     return NULL;
+ }
+ 
+diff --git a/wayland-host/tests/host/test_dmabuf_feedback.c b/wayland-host/tests/host/test_dmabuf_feedback.c
+index 9119d0f..6ae3f31 100644
+--- a/wayland-host/tests/host/test_dmabuf_feedback.c
++++ b/wayland-host/tests/host/test_dmabuf_feedback.c
+@@ -1,4 +1,5 @@
+ #include "compositor.h"
++#include "event_loop.h"
+ #include "dmabuf_device_report_protocol.h"
+ 
+ #include <assert.h>
+@@ -18,7 +19,7 @@ static pthread_t server_thread_id;
+ 
+ static void *server_thread(void *unused) {
+     (void)unused;
+-    while (!server_should_stop) trierarch_wayland_dispatch(server);
++    while (!server_should_stop) wait_and_dispatch(server);
+     return NULL;
+ }
+ 
+diff --git a/wayland-host/tests/host/test_repaint_pacing.c b/wayland-host/tests/host/test_repaint_pacing.c
+index 2937770..b8ebe49 100644
+--- a/wayland-host/tests/host/test_repaint_pacing.c
++++ b/wayland-host/tests/host/test_repaint_pacing.c
+@@ -5,6 +5,7 @@
+ #include "server_internal.h"
+ 
+ #include <assert.h>
++#include <poll.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <sys/syscall.h>
+@@ -43,6 +44,8 @@ static void fire_timer(int fd) {
+     timer_due[fd] = NEVER;
+     const struct itimerspec at_once = { .it_value = { .tv_nsec = 1 } };
+     assert(syscall(SYS_timerfd_settime, fd, 0, &at_once, NULL) == 0);
++    struct pollfd timer = { .fd = fd, .events = POLLIN };
++    assert(poll(&timer, 1, -1) == 1);
+ }
+ 
+ /* A panel whose vsyncs are not in phase with anything else. */
+@@ -163,6 +166,17 @@ int main(void) {
+     printf("120 Hz, 10 ms per frame: %u frames\n", run.frames);
+     assert(run.frames >= 950);
+ 
++    /* The fallback timer and a late vsync may be ready together.  The vsync
++     * disarms the timer; the dispatch that follows must not wait for it. */
++    trierarch_wayland_request_render(server);
++    fire_timer(server->repaint_fd);
++    trierarch_wayland_vsync(server, now_ns);
++    alarm(5);
++    trierarch_wayland_dispatch(server);
++    alarm(0);
++    assert(trierarch_wayland_begin_repaint(server));
++    trierarch_wayland_frame_presented(server, 0);
++
+     /* A vsync that never comes must not freeze the desktop. */
+     panel_silent = true;
+     vsync_due = NEVER;
+diff --git a/wayland-host/tests/host/test_seat_input.c b/wayland-host/tests/host/test_seat_input.c
+index fb87c6d..7fe1449 100644
+--- a/wayland-host/tests/host/test_seat_input.c
++++ b/wayland-host/tests/host/test_seat_input.c
+@@ -1,4 +1,5 @@
+ #include "compositor.h"
++#include "event_loop.h"
+ 
+ #include <assert.h>
+ #include <linux/memfd.h>
+@@ -46,7 +47,7 @@ static volatile int stop_server;
+ 
+ static void *server_thread(void *unused) {
+     (void)unused;
+-    while (!stop_server) trierarch_wayland_dispatch(server);
++    while (!stop_server) wait_and_dispatch(server);
+     return NULL;
+ }
+ 
+diff --git a/wayland-host/tests/host/test_server_create.c b/wayland-host/tests/host/test_server_create.c
+index 8667972..4a420e8 100644
+--- a/wayland-host/tests/host/test_server_create.c
++++ b/wayland-host/tests/host/test_server_create.c
+@@ -1,4 +1,5 @@
+ #include "compositor.h"
++#include "event_loop.h"
+ 
+ #include <assert.h>
+ #include <limits.h>
+@@ -18,7 +19,7 @@ static int exists(const char *runtime_dir, const char *name) {
+ static bool wait_for_repaint(wayland_server_t *server) {
+     for (int i = 0; i < 5; i++) {
+         if (trierarch_wayland_begin_repaint(server)) return true;
+-        trierarch_wayland_dispatch(server);
++        wait_and_dispatch(server);
+     }
+     return trierarch_wayland_begin_repaint(server);
+ }
+-- 
+2.51.0.windows.2
+
