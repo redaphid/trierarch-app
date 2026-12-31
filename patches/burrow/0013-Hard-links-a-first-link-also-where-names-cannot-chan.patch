@@ -1,0 +1,61 @@
+From 1cb53ca8708fe47841bbfbef56ef86c840bf0f71 Mon Sep 17 00:00:00 2001
+From: hypnodroid <iam@aaronherres.com>
+Date: Wed, 30 Dec 2026 17:28:47 -0700
+Subject: [PATCH 13/13] Hard links: a first link also where names cannot change
+ places
+
+Where a file system refuses RENAME_EXCHANGE, the file moves into the store
+before its name is made anew, as before. A kill between the two still costs
+the name there.
+
+What a kill leaves of a first link, one or two symlinks in the store that no
+name leads to, does not disturb the next: a test for that.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01BkVxNRLzGqcEYFeGH15ecY
+---
+ src/l2s.c          |  6 ++++++
+ tests/hardlinks.py | 10 ++++++++++
+ 2 files changed, 16 insertions(+)
+
+diff --git a/src/l2s.c b/src/l2s.c
+index 227db7d..4ea9cbc 100644
+--- a/src/l2s.c
++++ b/src/l2s.c
+@@ -284,6 +284,12 @@ static long new_chain(const char* old, const char* dir, long dir_length, const c
+     if ((r = sys(NR_symlinkat, final, AT_FDCWD, intermediate, 0)) == 0) {
+         r = sys6(NR_renameat2, AT_FDCWD, (long) old, AT_FDCWD, (long) final, RENAME_EXCHANGE, 0);
+         if (r == 0) return 0;
++        if (r == -EINVAL || r == -ENOSYS || r == -EPERM) { /* a file system that cannot: a kill can cost the name */
++            if ((r = sys(NR_renameat, AT_FDCWD, old, AT_FDCWD, final)) == 0) {
++                if ((r = sys(NR_symlinkat, intermediate, AT_FDCWD, old, 0)) == 0) return 0;
++                if (sys(NR_renameat, AT_FDCWD, final, AT_FDCWD, old) < 0) return r;
++            }
++        }
+         sys(NR_unlinkat, AT_FDCWD, intermediate, 0, 0);
+     }
+     sys(NR_unlinkat, AT_FDCWD, final, 0, 0);
+diff --git a/tests/hardlinks.py b/tests/hardlinks.py
+index 30895ac..0afa565 100644
+--- a/tests/hardlinks.py
++++ b/tests/hardlinks.py
+@@ -376,6 +376,16 @@ if host is not None:
+     ok(errors == [0, 0] and read(middle + ".0002") == "STORED" and read("old") == "ENOENT" and read("n3") == "NEW", "a new chain beside a dangling intermediate: %s" % errors)
+     clear(middle)
+ 
++    for whole_loop in False, True:  # a kill in the first link of a file with that inode: links that no name leads to
++        middle = stored(3, "")
++        clear(middle)
++        os.symlink(host + middle, middle + ".0002")
++        if whole_loop:
++            os.symlink(host + middle + ".0002", middle)
++        errors = [error_of(os.link, "n", "n2"), error_of(os.link, "n", "n3"), error_of(os.unlink, "n")]
++        ok(errors == [0, 0, 0] and read("n2") == read("n3") == "NEW" and os.lstat("n2").st_nlink == 2, "a first link where a killed one left %s: %s" % ("two links" if whole_loop else "one link", errors))
++        clear(middle)
++
+     middle = stored(3, "STORED")
+     errors = [error_of(os.link, "n", "n2"), error_of(os.link, "n", "n3")]
+     ok(errors == [0, errno.EMLINK] and read(middle + ".0003") == "STORED" and read("n") == read("n2") == "NEW", "a count that a stored file has: %s" % errors)
+-- 
+2.51.0.windows.2
+

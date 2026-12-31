@@ -1,0 +1,133 @@
+From 3e7c623f7497f7ceb32dc9ad9722919d90cce231 Mon Sep 17 00:00:00 2001
+From: hypnodroid <iam@aaronherres.com>
+Date: Wed, 30 Dec 2026 17:28:46 -0700
+Subject: [PATCH 12/13] Hard links: stat() waits for the lock once
+
+With a change half done and the lock taken, stat() of a hard link waited ten
+seconds for it, and then again as it followed the link.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01BkVxNRLzGqcEYFeGH15ecY
+---
+ src/burrow.h       |  6 ++++--
+ src/l2s.c          | 12 ++++++++----
+ src/trap.c         | 14 +++++++++-----
+ tests/hardlinks.py |  8 ++++++++
+ 4 files changed, 29 insertions(+), 11 deletions(-)
+
+diff --git a/src/burrow.h b/src/burrow.h
+index 53ea5ca..d1620f8 100644
+--- a/src/burrow.h
++++ b/src/burrow.h
+@@ -320,8 +320,10 @@ long proc_stat(struct kstat* st);
+ long proc_statx(struct kstatx* stx);
+ 
+ /* l2s.c */
+-int l2s_stat(const char* host, struct kstat* st);
+-int l2s_statx(const char* host, long flags, long mask, struct kstatx* stx);
++/* A faked hard link as its file: 1, 0 if @host is none, or a negative error if
++ * its file is missing, which l2s_find() then has waited for. */
++long l2s_stat(const char* host, struct kstat* st);
++long l2s_statx(const char* host, long flags, long mask, struct kstatx* stx);
+ long l2s_link(const char* old, const char* new);
+ int l2s_same(const char* a, const char* b); /* whether both are names of one faked hard link's file */
+ /* Before a call that may take the name @host away: whether it is a faked hard
+diff --git a/src/l2s.c b/src/l2s.c
+index 521fe99..227db7d 100644
+--- a/src/l2s.c
++++ b/src/l2s.c
+@@ -190,23 +190,27 @@ static long resolve_member(const char* host, char* intermediate, char* final) {
+     return r == -ENOENT ? 0 : r < 0 ? r : same(final, host);
+ }
+ 
+-int l2s_stat(const char* host, struct kstat* st) {
++long l2s_stat(const char* host, struct kstat* st) {
+     char intermediate[PATH_MAX], final[PATH_MAX];
+     if (!resolve_link(host, intermediate, final)) return 0;
+     long r = sys(NR_newfstatat, AT_FDCWD, final, st, AT_SYMLINK_NOFOLLOW);
+-    if (r == -ENOENT && l2s_find(intermediate, final) > 0)
++    if (r == -ENOENT) {
++        if ((r = l2s_find(intermediate, final)) < 0) return r;
+         r = sys(NR_newfstatat, AT_FDCWD, final, st, AT_SYMLINK_NOFOLLOW);
++    }
+     if (r < 0) return 0;
+     st->nlink = (uint32_t) count_of(final);
+     return 1;
+ }
+ 
+-int l2s_statx(const char* host, long flags, long mask, struct kstatx* stx) {
++long l2s_statx(const char* host, long flags, long mask, struct kstatx* stx) {
+     char intermediate[PATH_MAX], final[PATH_MAX];
+     if (!resolve_link(host, intermediate, final)) return 0;
+     long r = sys6(NR_statx, AT_FDCWD, (long) final, flags | AT_SYMLINK_NOFOLLOW, mask, (long) stx, 0);
+-    if (r == -ENOENT && l2s_find(intermediate, final) > 0)
++    if (r == -ENOENT) {
++        if ((r = l2s_find(intermediate, final)) < 0) return r;
+         r = sys6(NR_statx, AT_FDCWD, (long) final, flags | AT_SYMLINK_NOFOLLOW, mask, (long) stx, 0);
++    }
+     if (r < 0) return 0;
+     stx->nlink = (uint32_t) count_of(final);
+     return 1;
+diff --git a/src/trap.c b/src/trap.c
+index 973b9e4..ac44351 100644
+--- a/src/trap.c
++++ b/src/trap.c
+@@ -495,8 +495,10 @@ static long do_stat(long dirfd, const char* path, struct kstat* st, long flags)
+         char host[PATH_MAX];
+         r = stat_host(dirfd, path, 0, host, st);
+         if (r == -EACCES && proc_file(host) >= 0) r = proc_stat(st);
+-        if (r == 0 && (st->mode & S_IFMT) == S_IFLNK && !l2s_stat(host, st) && !(flags & AT_SYMLINK_NOFOLLOW))
+-            r = stat_host(dirfd, path, 1, host, st);
++        if (r == 0 && (st->mode & S_IFMT) == S_IFLNK) {
++            long link = l2s_stat(host, st);
++            if (link <= 0 && !(flags & AT_SYMLINK_NOFOLLOW)) r = link < 0 ? link : stat_host(dirfd, path, 1, host, st);
++        }
+     }
+     fake_stat(r, st);
+     return r;
+@@ -524,9 +526,11 @@ static long do_statx(long dirfd, const char* path, long flags, long mask, struct
+         long nofollow = (flags & ~AT_EMPTY_PATH) | AT_SYMLINK_NOFOLLOW;
+         r = statx_host(dirfd, path, 0, flags, mask | 1 /* STATX_TYPE */, host, stx);
+         if (r == -EACCES && proc_file(host) >= 0) r = proc_statx(stx);
+-        if (r == 0 && (stx->mode & S_IFMT) == S_IFLNK && !l2s_statx(host, nofollow, mask, stx) &&
+-            !(flags & AT_SYMLINK_NOFOLLOW))
+-            r = statx_host(dirfd, path, 1, flags, mask, host, stx);
++        if (r == 0 && (stx->mode & S_IFMT) == S_IFLNK) {
++            long link = l2s_statx(host, nofollow, mask, stx);
++            if (link <= 0 && !(flags & AT_SYMLINK_NOFOLLOW))
++                r = link < 0 ? link : statx_host(dirfd, path, 1, flags, mask, host, stx);
++        }
+     }
+     fake_statx(r, stx);
+     return r;
+diff --git a/tests/hardlinks.py b/tests/hardlinks.py
+index efaa301..30895ac 100644
+--- a/tests/hardlinks.py
++++ b/tests/hardlinks.py
+@@ -11,6 +11,7 @@ import signal
+ import stat
+ import subprocess
+ import tempfile
++import time
+ 
+ fails = 0
+ libc = ctypes.CDLL(None, use_errno=True)
+@@ -292,8 +293,15 @@ for style in ["new"] + (["proot"] if host is not None else []):
+     middle = half_done()
+     lock = os.open("/", os.O_RDONLY)
+     fcntl.flock(lock, fcntl.LOCK_EX)
++    start = time.monotonic()
++    pid = os.fork()
++    if pid == 0:
++        os._exit(error_of(os.stat, "a"))
+     e = error_of(append, ways["O_CREAT"])  # ten seconds
++    stat_error = os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
++    seconds = time.monotonic() - start
+     os.close(lock)
++    ok(stat_error == errno.ENOENT and seconds < 16, style + ": stat after a kill waits for the lock once: %d" % stat_error)
+     ok(e == errno.ENOENT and not os.path.lexists(middle + ".0002") and read("a") == "KEEP", style + ": O_CREAT after a kill, the lock taken: %d" % e)
+ 
+     # A file that gets its first link has its name all the time.
+-- 
+2.51.0.windows.2
+
