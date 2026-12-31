@@ -1,0 +1,194 @@
+From c4983bd03fd65161bcf86bf40703a6a52cb4bdae Mon Sep 17 00:00:00 2001
+From: hypnodroid <iam@aaronherres.com>
+Date: Wed, 30 Dec 2026 17:06:17 -0700
+Subject: [PATCH] Hard links: a name stays through a file's first link and a
+ failed repair
+
+The first link() of a file moved it into the store and then made the name
+anew as a symlink. Killed in between, the name was gone, and what another
+program wrote to it meanwhile was lost. Now the symlink is made in the store
+and changes places with the file (RENAME_EXCHANGE). On a file system without
+that, link() is an error.
+
+Where a half-done change could not be finished, as the disk was full, link()
+went on and removed the only link that led to the file. It stops now.
+
+link() on an intermediate or a stored file by its own name, as a copy of the
+directory with hard links does it, finishes a half-done change first. It
+took the two for files of their own, and the names led to nothing.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01BkVxNRLzGqcEYFeGH15ecY
+---
+ src/l2s.c          | 54 +++++++++++++++++++++++++---------------------
+ tests/hardlinks.py | 21 ++++++++++++++++++
+ 2 files changed, 50 insertions(+), 25 deletions(-)
+
+diff --git a/src/l2s.c b/src/l2s.c
+index 4122c1f..521fe99 100644
+--- a/src/l2s.c
++++ b/src/l2s.c
+@@ -19,6 +19,7 @@
+ #include "burrow.h"
+ 
+ #define EMLINK 31
++#define RENAME_EXCHANGE 2
+ #define PREFIX ".l2s."
+ #define STORE ".l2s" /* in the rootfs's root, hidden from its listing */
+ 
+@@ -114,7 +115,8 @@ static long finish_change(const char* intermediate, char* final) {
+         fresh_name(intermediate, fresh);
+         n = read_link(fresh, final);
+         if (n <= 5 || missing(final)) return -ENOENT;
+-        sys(NR_renameat, AT_FDCWD, fresh, AT_FDCWD, intermediate);
++        long r = sys(NR_renameat, AT_FDCWD, fresh, AT_FDCWD, intermediate);
++        if (r < 0) return r; /* a full disk: @fresh alone leads to the file */
+     }
+     return n > 5 && final[n - 5] == '.' ? n : -ENOENT;
+ }
+@@ -174,21 +176,18 @@ long l2s_dirents(long dirfd, char* buf, long size) {
+ 
+ /* The chain whose intermediate or file @host is, which readdir shows: a copy
+  * of the directory with hard links (pressure-vessel's) links them as files,
+- * and making one a link of its own would break the chain. */
+-static int resolve_member(const char* host, char* intermediate, char* final) {
++ * and making one a link of its own would break the chain. 0 if there is none,
++ * or a negative error. With the lock: a half-done change is finished. */
++static long resolve_member(const char* host, char* intermediate, char* final) {
+     long n = length_of(host);
+-    struct kstat st;
+     if (!starts_with(base_name(host), PREFIX) || n + 1 > PATH_MAX) return 0;
++    memcpy(intermediate, host, n + 1);
+     long m = read_link(host, final);
+-    if (m > 5 && l2s_target(final) && final[m - 5] == '.') { /* the intermediate */
+-        memcpy(intermediate, host, n + 1);
+-        return sys(NR_newfstatat, AT_FDCWD, final, &st, AT_SYMLINK_NOFOLLOW) == 0 && (st.mode & S_IFMT) == S_IFREG;
+-    }
++    if (m > 5 && l2s_target(final) && final[m - 5] == '.') return finish_change(intermediate, final);
+     if (n <= 5 || host[n - 5] != '.') return 0; /* the file: its intermediate is its name without the count */
+-    memcpy(intermediate, host, n - 5);
+     intermediate[n - 5] = 0;
+-    if (read_link(intermediate, final) != n || !same(final, host)) return 0;
+-    return 1;
++    long r = finish_change(intermediate, final);
++    return r == -ENOENT ? 0 : r < 0 ? r : same(final, host);
+ }
+ 
+ int l2s_stat(const char* host, struct kstat* st) {
+@@ -218,7 +217,8 @@ int l2s_statx(const char* host, long flags, long mask, struct kstatx* stx) {
+  * full disk changes nothing, and replaces the old one in one step. */
+ static long change_count(const char* intermediate, long by) {
+     char final[PATH_MAX], next[PATH_MAX], fresh[PATH_MAX];
+-    if (finish_change(intermediate, final) < 0) return -ENOENT;
++    long r = finish_change(intermediate, final);
++    if (r < 0) return r;
+     fresh_name(intermediate, fresh);
+     sys(NR_unlinkat, AT_FDCWD, fresh, 0, 0); /* of who was killed before the file's rename */
+     long count = count_of(final) + by;
+@@ -229,8 +229,7 @@ static long change_count(const char* intermediate, long by) {
+     }
+     with_count(final, count, next);
+     if (!missing(next)) return -EMLINK; /* a stored file that lost its intermediate */
+-    long r = sys(NR_symlinkat, next, AT_FDCWD, fresh, 0);
+-    if (r < 0) return r;
++    if ((r = sys(NR_symlinkat, next, AT_FDCWD, fresh, 0)) < 0) return r;
+     if ((r = sys(NR_renameat, AT_FDCWD, final, AT_FDCWD, next)) == 0)
+         return sys(NR_renameat, AT_FDCWD, fresh, AT_FDCWD, intermediate);
+     sys(NR_unlinkat, AT_FDCWD, fresh, 0, 0);
+@@ -255,8 +254,8 @@ void l2s_release(struct l2s_held* h, int gone) {
+     unlock_chains(h);
+ }
+ 
+-/* Moves @old to the file of a new chain named after @name in the directory
+- * of the first @dir_length bytes of @dir. */
++/* Makes @old the first name of a new chain, whose file it was, named after
++ * @name in the directory of the first @dir_length bytes of @dir. */
+ static long new_chain(const char* old, const char* dir, long dir_length, const char* name, char* intermediate,
+                       char* final) {
+     long n = dir_length + (long) sizeof(PREFIX) - 1 + length_of(name);
+@@ -274,7 +273,17 @@ static long new_chain(const char* old, const char* dir, long dir_length, const c
+         memcpy(final + n + 4, ".0002", 6);
+         if (missing(intermediate) && missing(final)) break;
+     }
+-    return sys(NR_renameat, AT_FDCWD, (long) old, AT_FDCWD, (long) final);
++    /* What will be @old is made in the file's place, and the two change places
++     * in one step: @old is there at any time, for others and if killed. */
++    long r = sys(NR_symlinkat, intermediate, AT_FDCWD, final, 0);
++    if (r < 0) return r;
++    if ((r = sys(NR_symlinkat, final, AT_FDCWD, intermediate, 0)) == 0) {
++        r = sys6(NR_renameat2, AT_FDCWD, (long) old, AT_FDCWD, (long) final, RENAME_EXCHANGE, 0);
++        if (r == 0) return 0;
++        sys(NR_unlinkat, AT_FDCWD, intermediate, 0, 0);
++    }
++    sys(NR_unlinkat, AT_FDCWD, final, 0, 0);
++    return r;
+ }
+ 
+ static long add_name(const char* old, const char* new) {
+@@ -283,8 +292,9 @@ static long add_name(const char* old, const char* new) {
+     long r = sys(NR_newfstatat, AT_FDCWD, old, &st, AT_SYMLINK_NOFOLLOW);
+     if (r < 0) return r;
+     if ((st.mode & S_IFMT) == S_IFDIR) return -EPERM;
+-    if (((st.mode & S_IFMT) == S_IFLNK && resolve_link(old, intermediate, final)) ||
+-        resolve_member(old, intermediate, final)) {
++    int linked = (st.mode & S_IFMT) == S_IFLNK && resolve_link(old, intermediate, final);
++    if (!linked && (r = resolve_member(old, intermediate, final)) < 0) return r;
++    if (linked || r > 0) {
+         if ((r = change_count(intermediate, 1)) < 0) return r;
+     } else {
+         char store[PATH_MAX], ino[24];
+@@ -301,12 +311,6 @@ static long add_name(const char* old, const char* new) {
+         if (n >= PATH_MAX || r == -EXDEV || r == -ENOENT || r == -EACCES)
+             r = new_chain(old, old, base_name(old) - old, base_name(old), intermediate, final);
+         if (r < 0) return r;
+-        if ((r = sys(NR_symlinkat, final, AT_FDCWD, intermediate, 0)) < 0 ||
+-            (r = sys(NR_symlinkat, intermediate, AT_FDCWD, old, 0)) < 0) {
+-            sys(NR_unlinkat, AT_FDCWD, intermediate, 0, 0);
+-            sys(NR_renameat, AT_FDCWD, final, AT_FDCWD, old);
+-            return r;
+-        }
+     }
+     r = sys(NR_symlinkat, intermediate, AT_FDCWD, new, 0);
+     if (r < 0) change_count(intermediate, -1);
+diff --git a/tests/hardlinks.py b/tests/hardlinks.py
+index 7310993..efaa301 100644
+--- a/tests/hardlinks.py
++++ b/tests/hardlinks.py
+@@ -282,6 +282,10 @@ for style in ["new"] + (["proot"] if host is not None else []):
+         e = error_of(append, opened)
+         ok(e != 0 and not os.path.lexists(middle), style + ": %s without the intermediate: %d" % (way, e))
+         clear(middle)
++    for member in "", ".0003":  # as a copy of the directory with hard links names them
++        middle = half_done()
++        e = error_of(os.link, middle + member, "x")
++        ok(e == 0 and read("a") == read("b") == read("x") == "KEEP" and os.lstat("a").st_nlink == 4, style + ": link of the store's own %s after a kill: %d" % (member or "intermediate", e))
+     half_done()
+     st = os.lstat("a")
+     ok(stat.S_ISREG(st.st_mode) and st.st_size == 4 and st.st_nlink == 3, style + ": lstat after a kill")
+@@ -292,6 +296,23 @@ for style in ["new"] + (["proot"] if host is not None else []):
+     os.close(lock)
+     ok(e == errno.ENOENT and not os.path.lexists(middle + ".0002") and read("a") == "KEEP", style + ": O_CREAT after a kill, the lock taken: %d" % e)
+ 
++    # A file that gets its first link has its name all the time.
++    make(style)
++    pid = os.fork()
++    if pid == 0:
++        for i in range(1000):
++            with open("p", "w") as f:
++                f.write("NEW")
++            os.rename("p", "n")
++            os.link("n", "x")
++            os.unlink("x")
++        os._exit(0)
++    gone = polls = 0
++    while os.waitpid(pid, os.WNOHANG)[0] == 0:
++        polls += 1
++        gone += not os.path.lexists("n")
++    ok(gone == 0 and polls > 100 and read("n") == "NEW", style + ": the name during the first link: gone %d times" % gone)
++
+     # What is written while the number of links changes is in the file.
+     make(style)
+     pid = os.fork()
+-- 
+2.51.0.windows.2
+
