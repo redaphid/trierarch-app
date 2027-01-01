@@ -35,8 +35,9 @@
         </activity>
         <!-- A home-screen entry straight into one profile. Static shortcuts
              would launch with FLAG_ACTIVITY_CLEAR_TASK and destroy the running
-             session's activity, so this is an alias instead. First of the
-             entries, so that getLaunchIntentForPackage finds it. -->
+             session's activity, so this is an alias instead. android:order
+             makes it the one getLaunchIntentForPackage finds: the build writes
+             the aliases in reverse. -->
         <activity-alias
             android:name=".HyprlandLauncher"
             android:exported="true"
@@ -44,7 +45,7 @@
             android:label="@string/hyprland_launcher"
             android:roundIcon="@drawable/ic_launcher_desktop"
             android:targetActivity=".MainActivity">
-            <intent-filter>
+            <intent-filter android:order="1">
                 <action android:name="android.intent.action.MAIN" />
 
                 <category android:name="android.intent.category.LAUNCHER" />

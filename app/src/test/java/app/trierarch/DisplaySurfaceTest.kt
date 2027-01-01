@@ -27,7 +27,7 @@ class DisplaySurfaceTest {
 
     /** The component names are in home-screen icons, Tasker tasks and scripts. */
     @Test
-    fun launcherEntriesAreLinuxThenTheRescueShell() {
+    fun launcherEntriesAreLinuxFirstAndTheRescueShell() {
         val arch = "trierarch-arch-proot-hyprland"
         val manifest = DocumentBuilderFactory.newInstance().newDocumentBuilder()
             .parse(File("src/main/AndroidManifest.xml")).documentElement
@@ -41,8 +41,11 @@ class DisplaySurfaceTest {
             },
         )
         assertEquals(
-            listOf(".HyprlandLauncher", ".ShellLauncher"),
-            entries.filter { it.elements("category").isNotEmpty() }.map { it.getAttribute("android:name") },
+            mapOf(".HyprlandLauncher" to "1", ".ShellLauncher" to ""),
+            entries.filter { it.elements("category").isNotEmpty() }.associate { entry ->
+                entry.getAttribute("android:name") to
+                    entry.elements("intent-filter").single().getAttribute("android:order")
+            },
         )
     }
 
