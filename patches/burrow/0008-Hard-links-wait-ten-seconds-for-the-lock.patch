@@ -1,0 +1,74 @@
+From 6aab46d9860b9fc59aecf5bcc6723098c0f7605d Mon Sep 17 00:00:00 2001
+From: hypnodroid <iam@aaronherres.com>
+Date: Wed, 30 Dec 2026 15:51:19 -0700
+Subject: [PATCH 8/8] Hard links: wait ten seconds for the lock
+
+Two to three seconds were too short for 40 processes on one chain in an
+emulated machine. With ten, 64 processes there still pass the limit in about
+one call of a thousand: nothing breaks, but a link() can be EMLINK.
+
+The child of a process killed in the middle of a change can hold the lock,
+as it has the descriptor too, until it ends or runs a program. The others
+wait as long, or ten seconds each and leave the count as it is.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01BkVxNRLzGqcEYFeGH15ecY
+---
+ src/l2s.c          |  5 +++--
+ tests/hardlinks.py | 12 ++++++++++--
+ 2 files changed, 13 insertions(+), 4 deletions(-)
+
+diff --git a/src/l2s.c b/src/l2s.c
+index 0b62d95..3e436a0 100644
+--- a/src/l2s.c
++++ b/src/l2s.c
+@@ -134,7 +134,8 @@ int l2s_statx(const char* host, long flags, long mask, struct kstatx* stx) {
+ /* One thread at a time changes chains: a count takes several steps. The lock
+  * is on the first root's directory (cfg.ipc is in it), and goes with a killed
+  * process. No signal meanwhile, whose handler could want it too. 0 if it is not
+- * to be had in two to three seconds, as a stopped process may have it, or for
++ * to be had in ten seconds, as a stopped process may have it, or the child of a
++ * killed one, forked in that moment, until it ends or runs a program, or for
+  * want of a descriptor: then no chain may change. Where the system refuses the
+  * lock to all, it goes without. unlock_chains() in each case. */
+ static int lock_chains(struct l2s_held* h) {
+@@ -149,7 +150,7 @@ static int lock_chains(struct l2s_held* h) {
+     long end = 0, now[2], pause[2] = {0, 100000};
+     while (sys(NR_flock, h->fd, 2 | 4 /* LOCK_EX | LOCK_NB */, 0, 0) == -11 /* EAGAIN */) {
+         sys(NR_clock_gettime, 1 /* CLOCK_MONOTONIC */, now, 0, 0);
+-        if (end == 0) end = now[0] + 2;
++        if (end == 0) end = now[0] + 10;
+         if (now[0] > end) return 0;
+         sys(NR_nanosleep, pause, 0, 0, 0);
+     }
+diff --git a/tests/hardlinks.py b/tests/hardlinks.py
+index ca4301a..f177336 100644
+--- a/tests/hardlinks.py
++++ b/tests/hardlinks.py
+@@ -196,13 +196,21 @@ for style in ["new"] + (["proot"] if host is not None else []):
+         continue
+     # Somebody has the lock, as a process stopped in a change would: names come and go, no count changes.
+     make(style, 3)
++    with open("m", "w"):
++        pass
+     lock = os.open("/", os.O_RDONLY)
+     fcntl.flock(lock, fcntl.LOCK_EX)
+-    errors = [error_of(os.link, "a", "x"), error_of(os.link, "n", "y"), error_of(os.unlink, "b"), error_of(os.rename, "n", "c")]
++    children = []
++    for call in (os.link, "a", "x"), (os.link, "m", "y"), (os.unlink, "b"), (os.rename, "n", "c"):  # each waits for ten seconds
++        pid = os.fork()
++        if pid == 0:
++            os._exit(error_of(*call))
++        children.append(pid)
++    errors = [os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]) for pid in children]
+     links = os.lstat("a").st_nlink
+     os.close(lock)
+     ok(errors == [errno.EMLINK, errno.EMLINK, 0, 0] and links == 3 and read("a") == "KEEP" and read("c") == "NEW" and
+-       sorted(n for n in os.listdir(".") if n[0] != ".") == ["a", "c"], style + ": the lock is taken: %s, %d links" % (errors, links))
++       sorted(n for n in os.listdir(".") if n[0] != ".") == ["a", "c", "m"], style + ": the lock is taken: %s, %d links" % (errors, links))
+     ok(error_of(os.link, "a", "x") == 0 and read("a") == read("x") == "KEEP" and os.lstat("x").st_nlink == 4, style + ": and free again")
+ 
+     # The same without a descriptor for it.
+-- 
+2.51.0.windows.2
+

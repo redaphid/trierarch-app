@@ -1,0 +1,419 @@
+From 3d1aff4143c787703cd40398f4fa11c00bdea619 Mon Sep 17 00:00:00 2001
+From: hypnodroid <iam@aaronherres.com>
+Date: Wed, 30 Dec 2026 16:34:31 -0700
+Subject: [PATCH] Hard links: an open never makes a chain's file anew
+
+A chain's file has another name after each link that comes or goes, and no
+name that its links lead to between the two renames of a change. open() with
+O_CREAT made an empty one there. After a kill at that point the names then
+opened the new file, and the next change could replace the real one. Without
+any kill, what a program appended while another made links could go to such a
+file and be lost.
+
+Now an open through a hard link goes without O_CREAT, and looks a file up
+again that was renamed meanwhile. Who finds the file missing, in open() or
+stat(), takes the lock and finishes the change that a kill left half done.
+Where that fails, as the file is lost or the lock taken for ten seconds, the
+open fails too: ENOENT, or ELOOP with O_NOFOLLOW.
+
+In a binding whose links the host resolves (not the rootfs) a half-done
+change is finished by stat() or the next link, not by a plain open().
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01BkVxNRLzGqcEYFeGH15ecY
+---
+ src/burrow.h       |  10 +++-
+ src/l2s.c          | 145 ++++++++++++++++++++++++++++-----------------
+ src/path.c         |   3 +
+ src/trap.c         |  28 +++++++--
+ tests/hardlinks.py |  81 ++++++++++++++++++++++++-
+ 5 files changed, 201 insertions(+), 66 deletions(-)
+
+diff --git a/src/burrow.h b/src/burrow.h
+index 5bc04a5..53ea5ca 100644
+--- a/src/burrow.h
++++ b/src/burrow.h
+@@ -336,7 +336,15 @@ struct l2s_held {
+ int l2s_hold(const char* host, struct l2s_held* h);
+ void l2s_release(struct l2s_held* h, int gone);
+ int l2s_target(const char* t); /* whether the symlink content @t names a faked hard link */
+-int l2s_file(const char* host, char* final); /* the file of the faked hard link @host, if it is one */
++int l2s_file(const char* host, char* final); /* the file of the faked hard link @host, if it is one that has it */
++/* The file of the intermediate @intermediate into @final, its length, or a
++ * negative error. One that is missing is in the middle of a change: that of a
++ * killed process is finished, that of another waited for. */
++long l2s_find(const char* intermediate, char* final);
++/* Whether open() of the guest path @path, at @host, goes through a faked hard
++ * link: it must not create the file then, which is only missing for now, or
++ * lost. A program may create one by its own name (a copy of the directory). */
++int l2s_through(const char* path, const char* host);
+ long l2s_dirents(long dirfd, char* buf, long size); /* getdents64() entries of faked hard links as files */
+ 
+ /* elf.c */
+diff --git a/src/l2s.c b/src/l2s.c
+index c5e1be4..4122c1f 100644
+--- a/src/l2s.c
++++ b/src/l2s.c
+@@ -58,9 +58,85 @@ static void with_count(const char* final, long count, char* out) {
+     for (int i = 1; i <= 4; i++, count /= 10) out[n - i] = (char) ('0' + count % 10);
+ }
+ 
++/* One thread at a time changes chains: a count takes several steps. The lock
++ * is on the first root's directory (cfg.ipc is in it), and goes with a killed
++ * process. No signal meanwhile, whose handler could want it too. 0 if it is not
++ * to be had in ten seconds, as a stopped process may have it, or the child of a
++ * killed one, forked in that moment, until it ends or runs a program, or for
++ * want of a descriptor: then no chain may change. Where the system refuses the
++ * lock to all, it goes without. unlock_chains() in each case. */
++static int lock_chains(struct l2s_held* h) {
++    uint64_t all = ~(1ull << (SIGSYS - 1));
++    char root[sizeof(cfg.ipc)];
++    long n = length_of(cfg.ipc) - 16; /* "/tmp/.burrow-ipc" */
++    memcpy(root, cfg.ipc, n);
++    root[n] = 0;
++    sys(NR_rt_sigprocmask, SIG_SETMASK, &all, &h->mask, 8);
++    h->fd = sys(NR_openat, AT_FDCWD, root, O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
++    if (h->fd < 0) return h->fd != -EMFILE && h->fd != -23 /* ENFILE */;
++    long end = 0, now[2], pause[2] = {0, 100000};
++    while (sys(NR_flock, h->fd, 2 | 4 /* LOCK_EX | LOCK_NB */, 0, 0) == -11 /* EAGAIN */) {
++        sys(NR_clock_gettime, 1 /* CLOCK_MONOTONIC */, now, 0, 0);
++        if (end == 0) end = now[0] + 10;
++        if (now[0] > end) return 0;
++        sys(NR_nanosleep, pause, 0, 0, 0);
++    }
++    return 1;
++}
++
++static void unlock_chains(struct l2s_held* h) {
++    if (h->fd >= 0) {
++        sys(NR_flock, h->fd, 8 /* LOCK_UN */, 0, 0); /* a child forked meanwhile has the descriptor too */
++        sys(NR_close, h->fd, 0, 0, 0);
++    }
++    sys(NR_rt_sigprocmask, SIG_SETMASK, &h->mask, 0, 8);
++}
++
++/* A chain's file may be a symlink, to nothing even. */
++static int missing(const char* final) {
++    struct kstat st;
++    return sys(NR_newfstatat, AT_FDCWD, final, &st, AT_SYMLINK_NOFOLLOW) == -ENOENT;
++}
++
++/* The new intermediate of a change, .l2s~name0001 for .l2s.name0001. */
++static void fresh_name(const char* intermediate, char* fresh) {
++    memcpy(fresh, intermediate, length_of(intermediate) + 1);
++    fresh[base_name(intermediate) - intermediate + 4] = '~';
++}
++
++/* The length of @final, the file of the chain of @intermediate, which exists
++ * then. Who was killed between the two renames of a change left it under the
++ * name that the new intermediate has: that change is finished. With the lock. */
++static long finish_change(const char* intermediate, char* final) {
++    char fresh[PATH_MAX];
++    long n = read_link(intermediate, final);
++    if (n > 5 && final[n - 5] == '.' && missing(final)) {
++        fresh_name(intermediate, fresh);
++        n = read_link(fresh, final);
++        if (n <= 5 || missing(final)) return -ENOENT;
++        sys(NR_renameat, AT_FDCWD, fresh, AT_FDCWD, intermediate);
++    }
++    return n > 5 && final[n - 5] == '.' ? n : -ENOENT;
++}
++
++long l2s_find(const char* intermediate, char* final) {
++    long n = read_link(intermediate, final);
++    if (n < 0 || !missing(final)) return n;
++    struct l2s_held h;
++    n = lock_chains(&h) ? finish_change(intermediate, final) : -ENOENT;
++    unlock_chains(&h);
++    return n;
++}
++
+ int l2s_file(const char* host, char* final) {
+     char intermediate[PATH_MAX];
+-    return resolve_link(host, intermediate, final);
++    return resolve_link(host, intermediate, final) && l2s_find(intermediate, final) > 0;
++}
++
++int l2s_through(const char* path, const char* host) {
++    char target[PATH_MAX];
++    return (l2s_target(host) && !same(base_name(path), base_name(host))) ||
++           (read_link(host, target) > 0 && l2s_target(target));
+ }
+ 
+ static int is_root(long dirfd) {
+@@ -118,7 +194,10 @@ static int resolve_member(const char* host, char* intermediate, char* final) {
+ int l2s_stat(const char* host, struct kstat* st) {
+     char intermediate[PATH_MAX], final[PATH_MAX];
+     if (!resolve_link(host, intermediate, final)) return 0;
+-    if (sys(NR_newfstatat, AT_FDCWD, final, st, AT_SYMLINK_NOFOLLOW) < 0) return 0;
++    long r = sys(NR_newfstatat, AT_FDCWD, final, st, AT_SYMLINK_NOFOLLOW);
++    if (r == -ENOENT && l2s_find(intermediate, final) > 0)
++        r = sys(NR_newfstatat, AT_FDCWD, final, st, AT_SYMLINK_NOFOLLOW);
++    if (r < 0) return 0;
+     st->nlink = (uint32_t) count_of(final);
+     return 1;
+ }
+@@ -126,67 +205,21 @@ int l2s_stat(const char* host, struct kstat* st) {
+ int l2s_statx(const char* host, long flags, long mask, struct kstatx* stx) {
+     char intermediate[PATH_MAX], final[PATH_MAX];
+     if (!resolve_link(host, intermediate, final)) return 0;
+-    if (sys6(NR_statx, AT_FDCWD, (long) final, flags | AT_SYMLINK_NOFOLLOW, mask, (long) stx, 0) < 0) return 0;
++    long r = sys6(NR_statx, AT_FDCWD, (long) final, flags | AT_SYMLINK_NOFOLLOW, mask, (long) stx, 0);
++    if (r == -ENOENT && l2s_find(intermediate, final) > 0)
++        r = sys6(NR_statx, AT_FDCWD, (long) final, flags | AT_SYMLINK_NOFOLLOW, mask, (long) stx, 0);
++    if (r < 0) return 0;
+     stx->nlink = (uint32_t) count_of(final);
+     return 1;
+ }
+ 
+-/* One thread at a time changes chains: a count takes several steps. The lock
+- * is on the first root's directory (cfg.ipc is in it), and goes with a killed
+- * process. No signal meanwhile, whose handler could want it too. 0 if it is not
+- * to be had in ten seconds, as a stopped process may have it, or the child of a
+- * killed one, forked in that moment, until it ends or runs a program, or for
+- * want of a descriptor: then no chain may change. Where the system refuses the
+- * lock to all, it goes without. unlock_chains() in each case. */
+-static int lock_chains(struct l2s_held* h) {
+-    uint64_t all = ~(1ull << (SIGSYS - 1));
+-    char root[sizeof(cfg.ipc)];
+-    long n = length_of(cfg.ipc) - 16; /* "/tmp/.burrow-ipc" */
+-    memcpy(root, cfg.ipc, n);
+-    root[n] = 0;
+-    sys(NR_rt_sigprocmask, SIG_SETMASK, &all, &h->mask, 8);
+-    h->fd = sys(NR_openat, AT_FDCWD, root, O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
+-    if (h->fd < 0) return h->fd != -EMFILE && h->fd != -23 /* ENFILE */;
+-    long end = 0, now[2], pause[2] = {0, 100000};
+-    while (sys(NR_flock, h->fd, 2 | 4 /* LOCK_EX | LOCK_NB */, 0, 0) == -11 /* EAGAIN */) {
+-        sys(NR_clock_gettime, 1 /* CLOCK_MONOTONIC */, now, 0, 0);
+-        if (end == 0) end = now[0] + 10;
+-        if (now[0] > end) return 0;
+-        sys(NR_nanosleep, pause, 0, 0, 0);
+-    }
+-    return 1;
+-}
+-
+-static void unlock_chains(struct l2s_held* h) {
+-    if (h->fd >= 0) {
+-        sys(NR_flock, h->fd, 8 /* LOCK_UN */, 0, 0); /* a child forked meanwhile has the descriptor too */
+-        sys(NR_close, h->fd, 0, 0, 0);
+-    }
+-    sys(NR_rt_sigprocmask, SIG_SETMASK, &h->mask, 0, 8);
+-}
+-
+-/* A chain's file may be a symlink, to nothing even. */
+-static int missing(const char* final) {
+-    struct kstat st;
+-    return sys(NR_newfstatat, AT_FDCWD, final, &st, AT_SYMLINK_NOFOLLOW) == -ENOENT;
+-}
+-
+ /* Adds @by to the count of the chain of @intermediate; the file goes with its
+- * last name. The new intermediate (.l2s~name0001) exists before the file is
+- * renamed, so that a full disk changes nothing, and replaces the old one in one
+- * step. Who was killed before that step left both: it is done first here. */
++ * last name. The new intermediate exists before the file is renamed, so that a
++ * full disk changes nothing, and replaces the old one in one step. */
+ static long change_count(const char* intermediate, long by) {
+     char final[PATH_MAX], next[PATH_MAX], fresh[PATH_MAX];
+-    long dir = base_name(intermediate) - intermediate;
+-    long n = read_link(intermediate, final);
+-    if (n <= 5 || final[n - 5] != '.') return -ENOENT;
+-    memcpy(fresh, intermediate, length_of(intermediate) + 1);
+-    fresh[dir + 4] = '~';
+-    if (missing(final)) {
+-        n = read_link(fresh, final);
+-        if (n <= 5 || final[n - 5] != '.' || missing(final)) return -ENOENT;
+-        sys(NR_renameat, AT_FDCWD, fresh, AT_FDCWD, intermediate);
+-    }
++    if (finish_change(intermediate, final) < 0) return -ENOENT;
++    fresh_name(intermediate, fresh);
+     sys(NR_unlinkat, AT_FDCWD, fresh, 0, 0); /* of who was killed before the file's rename */
+     long count = count_of(final) + by;
+     if (count > 9999) return -EMLINK;
+diff --git a/src/path.c b/src/path.c
+index 5edb3a9..02fb4b5 100644
+--- a/src/path.c
++++ b/src/path.c
+@@ -347,10 +347,13 @@ static long walk(const char* path, int follow, char* host, char* out) {
+             long t = sys(NR_readlinkat, AT_FDCWD, host, target, PATH_MAX - 1);
+             if (t < 0) return t;
+             target[t] = 0;
++            if (l2s_target(target) && t > 5 && target[t - 5] == '.' && (t = l2s_find(host, target)) < 0) return t;
+             long u = unhost(target, t);
+             if (u == t && l2s_target(target)) {
+                 /* A faked hard link made under another root (a walked binding
+                  * after chroot): its file is a host path, and no directory. */
++                char final[PATH_MAX];
++                if (target[t - 5] != '.' && l2s_find(target, final) == -ENOENT) return -ENOENT;
+                 return join(host, target, t, rest + at) < 0 || join(out, out, n, rest + at) < 0 ? -ENAMETOOLONG : 0;
+             }
+             t = u;
+diff --git a/src/trap.c b/src/trap.c
+index 2602b1b..973b9e4 100644
+--- a/src/trap.c
++++ b/src/trap.c
+@@ -973,7 +973,8 @@ static long open_as_root(long nr, const char* host, long flags, long a, long b)
+     if (r == -ELOOP && (flags & O_NOFOLLOW) && !(flags & O_PATH)) {
+         /* A faked hard link is its file, also unfollowed (ostree's checkouts). */
+         char final[PATH_MAX];
+-        if (l2s_file(host, final)) return open_as_root(nr, final, flags, a, b);
++        flags &= ~O_CREAT;
++        if (l2s_file(host, final)) return open_as_root(NR_openat, final, flags, flags, 0);
+     }
+     int proc = r == -EACCES && !(flags & O_PATH) ? proc_file(host) : -1;
+     if (proc >= 0) return proc_open(proc, flags);
+@@ -988,6 +989,23 @@ static long open_as_root(long nr, const char* host, long flags, long a, long b)
+     return r;
+ }
+ 
++/* open_as_root() of the guest path @path. The file of a faked hard link gets
++ * another name with each link that comes or goes: one that is not there is
++ * looked up again, and never made anew, empty, beside the real one. */
++static long open_path(long nr, long dirfd, const char* path, long flags, long a, long b) {
++    int follow = !(flags & O_NOFOLLOW) && (flags & (O_CREAT | O_EXCL)) != (O_CREAT | O_EXCL);
++    char host[PATH_MAX];
++    for (int tries = 1;; tries++) {
++        long r = host_path(dirfd, path, follow, host);
++        if (r < 0) return r;
++        int through = (flags & O_CREAT) && l2s_through(path, host);
++        if (through && (flags & O_DIRECTORY)) return -EINVAL; /* as the kernel has it */
++        long existing = flags & ~O_CREAT;
++        r = through && follow ? open_as_root(NR_openat, host, existing, existing, 0) : open_as_root(nr, host, flags, a, b);
++        if (r != -ENOENT || !through || tries == 10) return r;
++    }
++}
++
+ /* A descriptor opened O_PATH | O_NOFOLLOW on a faked hard link becomes its
+  * file's: the link is that file (ostree checks what it opened is no symlink). */
+ static long l2s_path_fd(long fd, long flags) {
+@@ -1270,8 +1288,7 @@ static long emulate(long nr, const uint64_t* x) {
+         if (flags & 020000000 /* __O_TMPFILE */) return -95 /* EOPNOTSUPP */;
+         long r = open_direct(dirfd, path, flags, (long) x[3]);
+         if (r != -ELOOP && r != -EINVAL && r != -EACCES) return l2s_path_fd(r, flags);
+-        int follow = !(flags & O_NOFOLLOW) && (flags & (O_CREAT | O_EXCL)) != (O_CREAT | O_EXCL);
+-        ON_HOST(follow, l2s_path_fd(open_as_root(NR_openat, host, flags, flags, (long) x[3]), flags));
++        return l2s_path_fd(open_path(NR_openat, dirfd, path, flags, flags, (long) x[3]), flags);
+     }
+     case NR_openat2: {
+         const struct open_how* how = (const struct open_how*) x[2];
+@@ -1280,9 +1297,8 @@ static long emulate(long nr, const uint64_t* x) {
+          * Flatpak's) confine the path themselves. */
+         if (how == 0) return -EFAULT;
+         if (how->resolve != 0) return -ENOSYS;
+-        int follow = !(how->flags & O_NOFOLLOW) && (how->flags & (O_CREAT | O_EXCL)) != (O_CREAT | O_EXCL);
+-        ON_HOST(follow, l2s_path_fd(open_as_root(NR_openat2, host, (long) how->flags, (long) how, (long) x[3]),
+-                                    (long) how->flags));
++        long flags = (long) how->flags;
++        return l2s_path_fd(open_path(NR_openat2, dirfd, path, flags, (long) how, (long) x[3]), flags);
+     }
+     case NR_getdents64: {
+         long r;
+diff --git a/tests/hardlinks.py b/tests/hardlinks.py
+index 571b399..7310993 100644
+--- a/tests/hardlinks.py
++++ b/tests/hardlinks.py
+@@ -7,6 +7,8 @@ import glob
+ import os
+ import resource
+ import shutil
++import signal
++import stat
+ import subprocess
+ import tempfile
+ 
+@@ -105,6 +107,32 @@ def as_user(f):
+     return os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
+ 
+ 
++def clear(middle):
++    for path in glob.glob(middle + "*"):
++        os.unlink(path)
++
++
++def openat2(path, flags):
++    how = (ctypes.c_uint64 * 3)(flags, 0o644, 0)
++    fd = libc.syscall(437, -100, path.encode(), how, ctypes.sizeof(how))
++    if fd < 0 and ctypes.get_errno() == errno.ENOSYS:
++        return os.open(path, flags, 0o644)
++    if fd < 0:
++        raise OSError(ctypes.get_errno(), "openat2")
++    return fd
++
++
++ways = {"O_CREAT": lambda: os.open("a", os.O_WRONLY | os.O_APPEND | os.O_CREAT),
++        "O_CREAT, O_NOFOLLOW": lambda: os.open("a", os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW),
++        "openat2": lambda: openat2("a", os.O_WRONLY | os.O_APPEND | os.O_CREAT)}
++
++
++def append(opened):
++    fd = opened()
++    os.write(fd, b"+")
++    os.close(fd)
++
++
+ for style in ["new"] + (["proot"] if host is not None else []):
+     make(style)
+     e = error_of(renameat2, "n", "b", NOREPLACE)
+@@ -234,10 +262,57 @@ for style in ["new"] + (["proot"] if host is not None else []):
+         ok(read("a") == read("b") == read("x") == "KEEP" and os.stat("a").st_nlink == (4 if half else 3) and not os.path.lexists(fresh),
+            style + ": a change that a kill left " + ("half done" if half else "at its start"))
+ 
++    # Between the two renames the file is under neither name. What opens it then must not make it anew, empty.
++    def half_done():
++        make(style)
++        middle = ("/.l2s/.l2s.%d" % os.lstat("a").st_ino if style == "new" else ".l2s.a") + "0001"
++        os.symlink(host + os.path.abspath(middle) + ".0003", middle.replace(".l2s.", ".l2s~"))
++        os.rename(middle + ".0002", middle + ".0003")
++        return middle
++
++    for way, opened in ways.items():
++        half_done()
++        e = error_of(append, opened) or error_of(os.link, "a", "x")
++        ok(e == 0 and read("a") == read("b") == read("x") == "KEEP+", style + ": %s after a kill: %d, %s" % (way, e, read("a")))
++        middle = half_done()
++        os.unlink(middle.replace(".l2s.", ".l2s~"))
++        e = error_of(append, opened)
++        ok(e != 0 and not os.path.lexists(middle + ".0002") and read(middle + ".0003") == "KEEP", style + ": %s of a lost file: %d" % (way, e))
++        os.unlink(middle)
++        e = error_of(append, opened)
++        ok(e != 0 and not os.path.lexists(middle), style + ": %s without the intermediate: %d" % (way, e))
++        clear(middle)
++    half_done()
++    st = os.lstat("a")
++    ok(stat.S_ISREG(st.st_mode) and st.st_size == 4 and st.st_nlink == 3, style + ": lstat after a kill")
++    middle = half_done()
++    lock = os.open("/", os.O_RDONLY)
++    fcntl.flock(lock, fcntl.LOCK_EX)
++    e = error_of(append, ways["O_CREAT"])  # ten seconds
++    os.close(lock)
++    ok(e == errno.ENOENT and not os.path.lexists(middle + ".0002") and read("a") == "KEEP", style + ": O_CREAT after a kill, the lock taken: %d" % e)
++
++    # What is written while the number of links changes is in the file.
++    make(style)
++    pid = os.fork()
++    if pid == 0:
++        while True:
++            error_of(os.link, "b", "x")
++            error_of(os.unlink, "x")
++    errors = [error_of(append, ways[way]) for way in list(ways) * 500]
++    os.kill(pid, signal.SIGKILL)
++    os.waitpid(pid, 0)
++    ok(not any(errors) and read("a") == read("b") == "KEEP" + "+" * 1500,
++       style + ": appended while links come and go: %d of 1500, %d errors" % (os.stat("a").st_size - 4, sum(map(bool, errors))))
+ 
+-def clear(middle):
+-    for path in glob.glob(middle + "*"):
+-        os.unlink(path)
++    make(style)
++    os.symlink(os.getcwd() + "/target", "s")
++    os.link("s", "s2", follow_symlinks=False)
++    e = error_of(append, lambda: os.open("s2", os.O_WRONLY | os.O_CREAT))
++    ok(e == 0 and read("target") == "+", style + ": O_CREAT through a hard-linked symlink: %d" % e)
++    with open(".l2s.b0001.0002", "w") as f:  # by its own name, as a copy of the directory does
++        f.write("COPY")
++    ok(read(".l2s.b0001.0002") == "COPY", style + ": a stored file by its own name")
+ 
+ 
+ def stored(count, content):
+-- 
+2.51.0.windows.2
+
