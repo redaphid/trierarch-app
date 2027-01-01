@@ -31,8 +31,8 @@ object InternalShellLaunchSpec {
                 esac
             }
             PS1='android:${'$'}{| trierarch_prompt_path; }${'$'} '
-            echo "This is Android's shell, not Linux. Linux programs do not exist here."
-            echo 'Tap the round button, then "Back to Linux". Or tap Linux on the home screen.'
+            echo "Android's shell, not Linux. No Linux programs."
+            echo "Back to Linux: round button, or the Linux icon."
             """.trimIndent() + "\n",
         )
         check(shellInitializationFile.isFile) {
