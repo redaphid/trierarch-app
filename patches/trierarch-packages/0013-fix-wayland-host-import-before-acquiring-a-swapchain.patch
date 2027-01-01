@@ -1,0 +1,67 @@
+From 0398579976f0a8125a92a9b530a62a0566c8286c Mon Sep 17 00:00:00 2001
+From: hypnodroid <iam@aaronherres.com>
+Date: Wed, 30 Dec 2026 08:29:42 -0700
+Subject: [PATCH 13/14] fix(wayland-host): import before acquiring a swapchain
+ image
+
+A frame whose buffers all failed to import returned with an image acquired
+and never presented. Enough of those and the swapchain has none left to
+give. Import first, so such a frame ends before it takes one.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01BkVxNRLzGqcEYFeGH15ecY
+---
+ wayland-host/src/vulkan_presenter.c | 30 +++++++++++++++--------------
+ 1 file changed, 16 insertions(+), 14 deletions(-)
+
+diff --git a/wayland-host/src/vulkan_presenter.c b/wayland-host/src/vulkan_presenter.c
+index bafc352..ec4adf2 100644
+--- a/wayland-host/src/vulkan_presenter.c
++++ b/wayland-host/src/vulkan_presenter.c
+@@ -2311,20 +2311,7 @@ static int presenter_present_draws(trierarch_vulkan_presenter *presenter,
+         return -1;
+     if (!presenter_wait_frame(presenter, 1000000000ULL)) return -1;
+     if (!presenter_ensure_swapchain_size(presenter)) return -1;
+-    uint32_t image_index = 0;
+-    VkResult vk = presenter->api.AcquireNextImageKHR(presenter->device, presenter->swapchain,
+-            UINT64_MAX, presenter->acquired, VK_NULL_HANDLE, &image_index);
+-    if (vk == VK_ERROR_OUT_OF_DATE_KHR) {
+-        LOGI("Vulkan presenter swapchain out of date; recreating");
+-        if (!presenter_create_swapchain(presenter) ||
+-                presenter->api.AcquireNextImageKHR(presenter->device, presenter->swapchain,
+-                        UINT64_MAX, presenter->acquired, VK_NULL_HANDLE, &image_index) != VK_SUCCESS)
+-            return -1;
+-    } else if (vk != VK_SUCCESS && vk != VK_SUBOPTIMAL_KHR) {
+-        return -1;
+-    }
+-    if (image_index >= presenter->swap_image_count || !presenter->swap_images)
+-        return -1;
++    /* Import first: an acquired image has to be presented. */
+     if (count > VULKAN_IMPORT_CACHE_SIZE) count = VULKAN_IMPORT_CACHE_SIZE;
+ 
+     struct {
+@@ -2349,6 +2336,21 @@ static int presenter_present_draws(trierarch_vulkan_presenter *presenter,
+     }
+     if (!entry_count) return -1;
+ 
++    uint32_t image_index = 0;
++    VkResult vk = presenter->api.AcquireNextImageKHR(presenter->device, presenter->swapchain,
++            UINT64_MAX, presenter->acquired, VK_NULL_HANDLE, &image_index);
++    if (vk == VK_ERROR_OUT_OF_DATE_KHR) {
++        LOGI("Vulkan presenter swapchain out of date; recreating");
++        if (!presenter_create_swapchain(presenter) ||
++                presenter->api.AcquireNextImageKHR(presenter->device, presenter->swapchain,
++                        UINT64_MAX, presenter->acquired, VK_NULL_HANDLE, &image_index) != VK_SUCCESS)
++            return -1;
++    } else if (vk != VK_SUCCESS && vk != VK_SUBOPTIMAL_KHR) {
++        return -1;
++    }
++    if (image_index >= presenter->swap_image_count || !presenter->swap_images)
++        return -1;
++
+     const bool rotate_scene = presenter->current_transform != VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR &&
+             presenter->composite_image;
+     VkImage target = rotate_scene ? presenter->composite_image :
+-- 
+2.51.0.windows.2
+

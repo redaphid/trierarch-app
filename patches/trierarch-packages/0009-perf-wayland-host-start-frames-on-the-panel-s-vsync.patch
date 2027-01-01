@@ -1,0 +1,267 @@
+From 0f0f2ad0c6174bb00258d3a23a316aba7f8fb402 Mon Sep 17 00:00:00 2001
+From: hypnodroid <iam@aaronherres.com>
+Date: Wed, 30 Dec 2026 07:58:26 -0700
+Subject: [PATCH 09/11] perf(wayland-host): start frames on the panel's vsync
+
+A timer at the panel's rate is not in phase with it, so frames slip past a
+vsync now and then: one refresh shows the old frame, or an extra frame
+queues in the swapchain and adds a refresh of latency until the next pause.
+
+Damage in a refresh that already has a frame now waits for an
+AChoreographer frame callback. Damage in a refresh without one is still
+drawn at once, so a guest slightly slower than the panel is not halved.
+A callback is requested only for damage; an idle desktop asks for none.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ wayland-host/src/compositor.c                 | 42 ++++++++++++---
+ wayland-host/src/compositor.h                 |  5 ++
+ wayland-host/src/jni_bridge.c                 | 26 ++++++++--
+ wayland-host/src/server_internal.h            |  3 ++
+ wayland-host/tests/host/test_repaint_pacing.c | 52 +++++++++++++++++++
+ 5 files changed, 117 insertions(+), 11 deletions(-)
+
+diff --git a/wayland-host/src/compositor.c b/wayland-host/src/compositor.c
+index e783358..7baf378 100644
+--- a/wayland-host/src/compositor.c
++++ b/wayland-host/src/compositor.c
+@@ -19,6 +19,9 @@
+ #define TRIERARCH_TAG "TrierarchWayland"
+ /* Until the panel reports its own. */
+ #define DEFAULT_REFRESH_PERIOD_NS 16666667ULL
++/* A vsync this late is not coming.  Paint without it: a guest waiting for a
++ * frame callback never commits again. */
++#define VSYNC_TIMEOUT_NS 100000000ULL
+ 
+ static int drain_counter_fd(int fd, uint32_t mask, void *data) {
+     (void)mask;
+@@ -34,18 +37,26 @@ static uint64_t monotonic_now_ns(void) {
+     return (uint64_t)now.tv_sec * 1000000000ULL + (uint64_t)now.tv_nsec;
+ }
+ 
++static bool set_repaint_timer(struct wayland_server *server, uint64_t at_ns) {
++    const struct itimerspec at = {
++        .it_value = { .tv_sec = (time_t)(at_ns / 1000000000ULL),
++                      .tv_nsec = (long)(at_ns % 1000000000ULL) },
++    };
++    return server->repaint_fd >= 0 &&
++            timerfd_settime(server->repaint_fd, TFD_TIMER_ABSTIME, &at, NULL) == 0;
++}
++
+ /* One frame per refresh: a request in a refresh that has shown no frame yet is
+- * due already, so the timer fires on the next dispatch. */
++ * due already, so the timer fires on the next dispatch.  Any other waits for
++ * the next vsync. */
+ static void schedule_repaint(struct wayland_server *server) {
+     if (!server || server->repaint_scheduled || server->repaint_ready ||
+             server->repaint_rendering) return;
+-    const uint64_t due = server->repaint_refresh_ns + server->refresh_period_ns;
+-    const struct itimerspec at = {
+-        .it_value = { .tv_sec = (time_t)(due / 1000000000ULL),
+-                      .tv_nsec = (long)(due % 1000000000ULL) },
+-    };
+-    if (server->repaint_fd >= 0 &&
+-            timerfd_settime(server->repaint_fd, TFD_TIMER_ABSTIME, &at, NULL) == 0) {
++    uint64_t due = server->repaint_refresh_ns + server->refresh_period_ns;
++    if (server->request_vsync && due > monotonic_now_ns() &&
++            server->request_vsync(server->request_vsync_data))
++        due += VSYNC_TIMEOUT_NS;
++    if (set_repaint_timer(server, due)) {
+         server->repaint_scheduled = true;
+         return;
+     }
+@@ -55,6 +66,21 @@ static void schedule_repaint(struct wayland_server *server) {
+     server->repaint_ready = true;
+ }
+ 
++void trierarch_wayland_set_vsync_source(wayland_server_t *server,
++        bool (*request)(void *data), void *data) {
++    server->request_vsync = request;
++    server->request_vsync_data = data;
++}
++
++void trierarch_wayland_vsync(wayland_server_t *server, uint64_t vsync_ns) {
++    if (!server->repaint_scheduled) return;
++    set_repaint_timer(server, 0);
++    server->repaint_scheduled = false;
++    /* Makes this vsync the moment the frame was due. */
++    server->repaint_refresh_ns = vsync_ns - server->refresh_period_ns;
++    if (server->repaint_needed) server->repaint_ready = true;
++}
++
+ static int repaint_timer_fired(int fd, uint32_t mask, void *data) {
+     struct wayland_server *server = data;
+     drain_counter_fd(fd, mask, data);
+diff --git a/wayland-host/src/compositor.h b/wayland-host/src/compositor.h
+index f385af9..f28f52a 100644
+--- a/wayland-host/src/compositor.h
++++ b/wayland-host/src/compositor.h
+@@ -20,6 +20,11 @@ void trierarch_wayland_repaint_failed(wayland_server_t *server);
+ void trierarch_wayland_request_render(wayland_server_t *server);
+ void trierarch_wayland_set_output_size(wayland_server_t *server, int width, int height);
+ void trierarch_wayland_set_refresh_period(wayland_server_t *server, uint64_t period_ns);
++/* request() asks for a single trierarch_wayland_vsync() at the next vsync and
++ * returns whether one will come.  It is not called while the output is idle. */
++void trierarch_wayland_set_vsync_source(wayland_server_t *server,
++        bool (*request)(void *data), void *data);
++void trierarch_wayland_vsync(wayland_server_t *server, uint64_t vsync_ns);
+ int trierarch_output_logical_width(wayland_server_t *server);
+ int trierarch_output_logical_height(wayland_server_t *server);
+ bool trierarch_wayland_has_surface(wayland_server_t *server);
+diff --git a/wayland-host/src/jni_bridge.c b/wayland-host/src/jni_bridge.c
+index 2f9eb24..af69a17 100644
+--- a/wayland-host/src/jni_bridge.c
++++ b/wayland-host/src/jni_bridge.c
+@@ -174,8 +174,24 @@ static void refresh_rate_changed(int64_t period_ns, void *data) {
+     if (period_ns > 0) trierarch_wayland_set_refresh_period(data, (uint64_t)period_ns);
+ }
+ 
++/* Both belong to the dispatch thread. */
++static AChoreographer *choreographer;
++static bool vsync_requested;
++
++static void vsync_arrived(long vsync_ns, void *data) {
++    vsync_requested = false;
++    trierarch_wayland_vsync(data, (uint64_t)vsync_ns);
++}
++
++static bool request_vsync(void *data) {
++    if (!vsync_requested)
++        AChoreographer_postFrameCallback(choreographer, vsync_arrived, data);
++    vsync_requested = true;
++    return true;
++}
++
+ /* Android calls back with the current period and again whenever it changes. */
+-static void follow_panel_refresh(AChoreographer *choreographer, wayland_server_t *active_server) {
++static void follow_panel_refresh(wayland_server_t *active_server) {
+     /* API 30; the library is built for 26. */
+     void (*register_callback)(AChoreographer *, void (*)(int64_t, void *), void *) = NULL;
+     void *android = dlopen("libandroid.so", RTLD_NOW);
+@@ -191,8 +207,12 @@ static void *dispatch_loop(void *argument) {
+     const int wayland_ready = 1;
+     ALooper_addFd(looper, trierarch_wayland_event_fd(active_server), wayland_ready,
+             ALOOPER_EVENT_INPUT, NULL, NULL);
+-    AChoreographer *choreographer = AChoreographer_getInstance();
+-    if (choreographer) follow_panel_refresh(choreographer, active_server);
++    vsync_requested = false;
++    choreographer = AChoreographer_getInstance();
++    if (choreographer) {
++        follow_panel_refresh(active_server);
++        trierarch_wayland_set_vsync_source(active_server, request_vsync, active_server);
++    }
+     for (;;) {
+         trierarch_wayland_flush(active_server);
+         if (ALooper_pollOnce(-1, NULL, NULL, NULL) == wayland_ready)
+diff --git a/wayland-host/src/server_internal.h b/wayland-host/src/server_internal.h
+index eec362e..03cd324 100644
+--- a/wayland-host/src/server_internal.h
++++ b/wayland-host/src/server_internal.h
+@@ -261,6 +261,9 @@ struct wayland_server {
+     bool repaint_ready;
+     bool repaint_rendering;
+     uint64_t refresh_period_ns;
++    /* Asks for one trierarch_wayland_vsync(); without it a timer keeps time. */
++    bool (*request_vsync)(void *data);
++    void *request_vsync_data;
+     /* Start of the refresh in which the last frame was drawn. */
+     uint64_t repaint_refresh_ns;
+     /* One-second host-side frame-pipeline counters. */
+diff --git a/wayland-host/tests/host/test_repaint_pacing.c b/wayland-host/tests/host/test_repaint_pacing.c
+index 28c3924..fdf5e28 100644
+--- a/wayland-host/tests/host/test_repaint_pacing.c
++++ b/wayland-host/tests/host/test_repaint_pacing.c
+@@ -45,12 +45,31 @@ static void fire_timer(int fd) {
+     assert(syscall(SYS_timerfd_settime, fd, 0, &at_once, NULL) == 0);
+ }
+ 
++/* A panel whose vsyncs are not in phase with anything else. */
++static uint64_t panel_period_ns;
++static uint64_t vsync_due = NEVER;
++static uint64_t last_vsync_ns;
++static bool panel_silent;
++
++static uint64_t next_vsync(uint64_t after_ns) {
++    const uint64_t phase = 3 * MS + 77;
++    return ((after_ns - phase) / panel_period_ns + 1) * panel_period_ns + phase;
++}
++
++static bool request_vsync(void *data) {
++    (void)data;
++    if (!panel_silent) vsync_due = next_vsync(now_ns);
++    return true;
++}
++
+ struct run {
+     unsigned int frames;
+     unsigned int wakeups;
+     uint64_t first_frame_ns;
+     uint64_t last_frame_ns;
+     uint64_t longest_gap_ns;
++    /* Frames started more than 1 ms after a vsync. */
++    unsigned int off_vsync;
+ };
+ 
+ /* A guest that commits work_ns after each frame callback, first at commit_at. */
+@@ -61,11 +80,17 @@ static struct run run_guest(struct wayland_server *server, uint64_t commit_at,
+     for (;;) {
+         const uint64_t repaint = timer_due[server->repaint_fd];
+         uint64_t next = commit_at < repaint ? commit_at : repaint;
++        if (vsync_due < next) next = vsync_due;
+         if (next > end) break;
+         if (next > now_ns) now_ns = next;
+         if (next == commit_at) {
+             commit_at = NEVER;
+             trierarch_wayland_request_render(server);
++        } else if (next == vsync_due) {
++            run.wakeups++;
++            last_vsync_ns = vsync_due;
++            vsync_due = NEVER;
++            trierarch_wayland_vsync(server, last_vsync_ns);
+         } else {
+             run.wakeups++;
+             fire_timer(server->repaint_fd);
+@@ -75,6 +100,7 @@ static struct run run_guest(struct wayland_server *server, uint64_t commit_at,
+         if (!run.frames) run.first_frame_ns = now_ns;
+         else if (now_ns - run.last_frame_ns > run.longest_gap_ns)
+             run.longest_gap_ns = now_ns - run.last_frame_ns;
++        if (now_ns - last_vsync_ns > MS) run.off_vsync++;
+         run.last_frame_ns = now_ns;
+         run.frames++;
+         now_ns += render_ns;
+@@ -118,6 +144,32 @@ int main(void) {
+         expect_rate(run, 10 * SECOND, rates[i]);
+     }
+ 
++    /* With a vsync source every frame but the first starts on a vsync. */
++    trierarch_wayland_set_vsync_source(server, request_vsync, NULL);
++    for (unsigned int i = 0; i < sizeof(rates) / sizeof(rates[0]); i++) {
++        panel_period_ns = SECOND / rates[i];
++        trierarch_wayland_set_refresh_period(server, panel_period_ns);
++        run_guest(server, now_ns, 4 * MS, MS, SECOND);
++        run = run_guest(server, now_ns, 4 * MS, MS, 10 * SECOND);
++        expect_rate(run, 10 * SECOND, rates[i]);
++        assert(run.off_vsync <= 1);
++    }
++
++    /* A guest a little slower than the panel keeps its own pace; waiting for
++     * a vsync each time would halve it. */
++    panel_period_ns = SECOND / 120;
++    trierarch_wayland_set_refresh_period(server, panel_period_ns);
++    run = run_guest(server, now_ns, 9 * MS, MS, 10 * SECOND);
++    printf("120 Hz, 10 ms per frame: %u frames\n", run.frames);
++    assert(run.frames >= 950);
++
++    /* A vsync that never comes must not freeze the desktop. */
++    panel_silent = true;
++    vsync_due = NEVER;
++    run = run_guest(server, now_ns, 4 * MS, MS, 10 * SECOND);
++    assert(run.frames > 50);
++    panel_silent = false;
++
+     /* Once the guest stops, nothing wakes the host. */
+     run_guest(server, NEVER, NEVER, MS, SECOND);
+     run = run_guest(server, NEVER, NEVER, MS, 60 * SECOND);
+-- 
+2.51.0.windows.2
+
