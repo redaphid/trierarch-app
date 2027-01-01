@@ -3,4 +3,5 @@
     <color name="black">#FF000000</color>
     <color name="white">#FFFFFFFF</color>
     <color name="launcher_desktop_background">#FF1A1B26</color>
+    <color name="launcher_rescue_background">#FFC2410C</color>
 </resources>

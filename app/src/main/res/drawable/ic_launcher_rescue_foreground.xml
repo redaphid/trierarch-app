@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- A lifebuoy: the bands are gaps, so that it also reads in one colour. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <path
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="13"
+        android:pathData="M70.64,59.41A17.5,17.5 0,0 1,59.41,70.64 M48.59,70.64A17.5,17.5 0,0 1,37.36,59.41 M37.36,48.59A17.5,17.5 0,0 1,48.59,37.36 M59.41,37.36A17.5,17.5 0,0 1,70.64,48.59" />
+    <path
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="2"
+        android:pathData="M31,54a23,23 0,1 1,46,0a23,23 0,1 1,-46,0z M42,54a12,12 0,1 1,24,0a12,12 0,1 1,-24,0z" />
+</vector>
