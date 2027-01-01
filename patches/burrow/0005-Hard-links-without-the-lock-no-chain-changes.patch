@@ -1,0 +1,219 @@
+From f663e37cc509b5fc964829cfbb1e85e2feb2b52e Mon Sep 17 00:00:00 2001
+From: hypnodroid <iam@aaronherres.com>
+Date: Wed, 30 Dec 2026 15:02:00 -0700
+Subject: [PATCH 5/8] Hard links: without the lock, no chain changes
+
+Who waited two to three seconds for the lock went on without it, beside a
+process that was stopped in the middle of a change. The two could leave the
+names leading to no file. Now the chain stays as it is: a name still goes,
+and the count is then too high, which loses nothing; link() is EMLINK. The
+same without a descriptor for the lock. Where the system refuses the lock,
+links work without it, as before.
+
+The new intermediate has a name per chain, .l2s~name0001 for .l2s.name0001.
+What a kill between the two renames leaves is thus known, and the next
+change of the chain finishes it first.
+
+A count too high has one visible effect: "rm -r" of a directory with a chain
+of proot's in it can say that it is not empty, and works the second time.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01BkVxNRLzGqcEYFeGH15ecY
+---
+ src/burrow.h       |  3 ++-
+ src/l2s.c          | 39 +++++++++++++++++++++++----------------
+ tests/hardlinks.py | 40 ++++++++++++++++++++++++++++++++++++++--
+ 3 files changed, 63 insertions(+), 19 deletions(-)
+
+diff --git a/src/burrow.h b/src/burrow.h
+index 3ccbe57..6425e82 100644
+--- a/src/burrow.h
++++ b/src/burrow.h
+@@ -325,7 +325,8 @@ int l2s_statx(const char* host, long flags, long mask, struct kstatx* stx);
+ long l2s_link(const char* old, const char* new);
+ /* Before a call that may take the name @host away: whether it is a faked hard
+  * link, whose chain then stays as it is until l2s_release(), which is told
+- * whether the name is @gone: one link less. */
++ * whether the name is @gone: one link less. 0 also if the chain may not change
++ * now: its count is then too high, which loses nothing. */
+ struct l2s_held {
+     char intermediate[PATH_MAX];
+     uint64_t mask;
+diff --git a/src/l2s.c b/src/l2s.c
+index 45198c2..e73b358 100644
+--- a/src/l2s.c
++++ b/src/l2s.c
+@@ -18,6 +18,7 @@
+ 
+ #include "burrow.h"
+ 
++#define EMLINK 31
+ #define PREFIX ".l2s."
+ #define STORE ".l2s" /* in the rootfs's root, hidden from its listing */
+ 
+@@ -132,9 +133,11 @@ int l2s_statx(const char* host, long flags, long mask, struct kstatx* stx) {
+ 
+ /* One thread at a time changes chains: a count takes several steps. The lock
+  * is on the first root's directory (cfg.ipc is in it), and goes with a killed
+- * process. No signal meanwhile, whose handler could want it too. After two
+- * or three seconds it goes without: a stopped process may have it. */
+-static void lock_chains(struct l2s_held* h) {
++ * process. No signal meanwhile, whose handler could want it too. 0 if it is not
++ * to be had in two to three seconds, as a stopped process may have it, or for
++ * want of a descriptor: then no chain may change. Where the system refuses the
++ * lock to all, it goes without. unlock_chains() in each case. */
++static int lock_chains(struct l2s_held* h) {
+     uint64_t all = ~(1ull << (SIGSYS - 1));
+     char root[sizeof(cfg.ipc)];
+     long n = length_of(cfg.ipc) - 16; /* "/tmp/.burrow-ipc" */
+@@ -142,14 +145,15 @@ static void lock_chains(struct l2s_held* h) {
+     root[n] = 0;
+     sys(NR_rt_sigprocmask, SIG_SETMASK, &all, &h->mask, 8);
+     h->fd = sys(NR_openat, AT_FDCWD, root, O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
+-    if (h->fd < 0) return;
++    if (h->fd < 0) return h->fd != -EMFILE && h->fd != -23 /* ENFILE */;
+     long end = 0, now[2], pause[2] = {0, 100000};
+     while (sys(NR_flock, h->fd, 2 | 4 /* LOCK_EX | LOCK_NB */, 0, 0) == -11 /* EAGAIN */) {
+         sys(NR_clock_gettime, 1 /* CLOCK_MONOTONIC */, now, 0, 0);
+         if (end == 0) end = now[0] + 2;
+-        if (now[0] > end) break;
++        if (now[0] > end) return 0;
+         sys(NR_nanosleep, pause, 0, 0, 0);
+     }
++    return 1;
+ }
+ 
+ static void unlock_chains(struct l2s_held* h) {
+@@ -161,24 +165,29 @@ static void unlock_chains(struct l2s_held* h) {
+ }
+ 
+ /* Adds @by to the count of the chain of @intermediate; the file goes with its
+- * last name. The new intermediate exists before the file is renamed, so that a
+- * full disk changes nothing, and replaces the old one in one step. */
++ * last name. The new intermediate (.l2s~name0001) exists before the file is
++ * renamed, so that a full disk changes nothing, and replaces the old one in one
++ * step. Who was killed before that step left both: it is done first here. */
+ static long change_count(const char* intermediate, long by) {
+     char final[PATH_MAX], next[PATH_MAX], fresh[PATH_MAX];
+     long dir = base_name(intermediate) - intermediate;
+     long n = read_link(intermediate, final);
+     if (n <= 5 || final[n - 5] != '.') return -ENOENT;
++    memcpy(fresh, intermediate, length_of(intermediate) + 1);
++    fresh[dir + 4] = '~';
++    if (sys(NR_faccessat, AT_FDCWD, final, 0, 0) == -ENOENT) {
++        n = read_link(fresh, final);
++        if (n <= 5 || final[n - 5] != '.' || sys(NR_faccessat, AT_FDCWD, final, 0, 0) < 0) return -ENOENT;
++        sys(NR_renameat, AT_FDCWD, fresh, AT_FDCWD, intermediate);
++    }
++    sys(NR_unlinkat, AT_FDCWD, fresh, 0, 0); /* of who was killed before the file's rename */
+     long count = count_of(final) + by;
+-    if (count > 9999) return -31 /* EMLINK */;
++    if (count > 9999) return -EMLINK;
+     if (count <= 0) {
+         sys(NR_unlinkat, AT_FDCWD, intermediate, 0, 0);
+         return sys(NR_unlinkat, AT_FDCWD, final, 0, 0);
+     }
+-    if (dir + 6 > PATH_MAX) return -ENAMETOOLONG;
+-    memcpy(fresh, intermediate, dir);
+-    memcpy(fresh + dir, ".l2s~", 6);
+     with_count(final, count, next);
+-    sys(NR_unlinkat, AT_FDCWD, fresh, 0, 0); /* of a killed thread */
+     long r = sys(NR_symlinkat, next, AT_FDCWD, fresh, 0);
+     if (r < 0) return r;
+     if ((r = sys(NR_renameat, AT_FDCWD, final, AT_FDCWD, next)) == 0)
+@@ -190,8 +199,7 @@ static long change_count(const char* intermediate, long by) {
+ int l2s_hold(const char* host, struct l2s_held* h) {
+     char final[PATH_MAX];
+     if (!resolve_link(host, h->intermediate, final)) return 0;
+-    lock_chains(h);
+-    if (resolve_link(host, h->intermediate, final)) return 1;
++    if (lock_chains(h) && resolve_link(host, h->intermediate, final)) return 1;
+     unlock_chains(h);
+     return 0;
+ }
+@@ -260,8 +268,7 @@ static long add_name(const char* old, const char* new) {
+ 
+ long l2s_link(const char* old, const char* new) {
+     struct l2s_held h;
+-    lock_chains(&h);
+-    long r = add_name(old, new);
++    long r = lock_chains(&h) ? add_name(old, new) : -EMLINK;
+     unlock_chains(&h);
+     return r;
+ }
+diff --git a/tests/hardlinks.py b/tests/hardlinks.py
+index 66ea0a3..a81a3fa 100644
+--- a/tests/hardlinks.py
++++ b/tests/hardlinks.py
+@@ -2,7 +2,9 @@
+ # count below the number of names loses the file when some of them go.
+ import ctypes
+ import errno
++import fcntl
+ import os
++import resource
+ import shutil
+ import subprocess
+ import tempfile
+@@ -63,7 +65,8 @@ host = host_prefix()
+ def make(style, count=2):
+     """An empty directory with a, b (and c...) as names of one file, and n, another file."""
+     os.chdir(top)
+-    shutil.rmtree("w", ignore_errors=True)
++    for _ in range(9):  # a chain in it with a count too high is renamed while its names go, and stays the first time
++        shutil.rmtree("w", ignore_errors=True)
+     os.mkdir("w")
+     os.chdir("w")
+     names = "abcdefgh"[:count]
+@@ -174,6 +177,39 @@ for style in ["new"] + (["proot"] if host is not None else []):
+     good = [os.waitpid(pid, 0)[1] for pid in children] == [0] * 4
+     ok(good and whole("b", "a"), style + ": four processes link, unlink and rename at once")
+ 
++    if host is None:
++        continue
++    # Somebody has the lock, as a process stopped in a change would: names come and go, no count changes.
++    make(style, 3)
++    lock = os.open("/", os.O_RDONLY)
++    fcntl.flock(lock, fcntl.LOCK_EX)
++    errors = [error_of(os.link, "a", "x"), error_of(os.link, "n", "y"), error_of(os.unlink, "b"), error_of(os.rename, "n", "c")]
++    links = os.lstat("a").st_nlink
++    os.close(lock)
++    ok(errors == [errno.EMLINK, errno.EMLINK, 0, 0] and links == 3 and read("a") == "KEEP" and read("c") == "NEW" and
++       sorted(n for n in os.listdir(".") if n[0] != ".") == ["a", "c"], style + ": the lock is taken: %s, %d links" % (errors, links))
++    ok(error_of(os.link, "a", "x") == 0 and read("a") == read("x") == "KEEP" and os.lstat("x").st_nlink == 4, style + ": and free again")
++
++    # The same without a descriptor for it.
++    make(style)
++    pid = os.fork()
++    if pid == 0:
++        resource.setrlimit(resource.RLIMIT_NOFILE, (0, 0))
++        os._exit(not (error_of(os.link, "a", "x") == errno.EMLINK and error_of(os.unlink, "b") == 0))
++    ok(os.waitpid(pid, 0)[1] == 0 and read("a") == "KEEP" and os.lstat("a").st_nlink == 2, style + ": no descriptor for the lock")
++
++    # A process killed between the two renames of a change, and one killed before them.
++    for half in True, False:
++        make(style)
++        middle = ("/.l2s/.l2s.%d" % os.lstat("a").st_ino if style == "new" else ".l2s.a") + "0001"
++        fresh = middle.replace(".l2s.", ".l2s~")
++        os.symlink(host + os.path.abspath(middle) + ".0003", fresh)
++        if half:
++            os.rename(middle + ".0002", middle + ".0003")
++        error_of(os.link, "a", "x")
++        ok(read("a") == read("b") == read("x") == "KEEP" and os.stat("a").st_nlink == (4 if half else 3) and not os.path.lexists(fresh),
++           style + ": a change that a kill left " + ("half done" if half else "at its start"))
++
+ if host is not None:
+     make("proot")
+     os.rename(".l2s.a0001.0002", ".l2s.a0001.9999")
+@@ -184,7 +220,7 @@ if host is not None:
+     inode = os.lstat("a").st_ino
+     os.unlink("a")
+     os.unlink("b")
+-    ok(not [n for n in os.listdir("/.l2s") if n.startswith(".l2s~") or os.lstat("/.l2s/" + n).st_ino == inode], "the last name takes the file along")
++    ok(not [n for n in os.listdir("/.l2s") if n[5:].startswith("%d0" % inode) or os.lstat("/.l2s/" + n).st_ino == inode], "the last name takes the file along")
+ os.chdir("/")
+ shutil.rmtree(top)
+ raise SystemExit(fails != 0)
+-- 
+2.51.0.windows.2
+

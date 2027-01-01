@@ -1,0 +1,119 @@
+From 04103658123e5ea0e7eee69b59326f4a552e59e7 Mon Sep 17 00:00:00 2001
+From: hypnodroid <iam@aaronherres.com>
+Date: Wed, 30 Dec 2026 14:02:02 -0700
+Subject: [PATCH 4/4] Hard links made in a new root: kept in the first root's
+ store
+
+After chroot() (bwrap, Flatpak, a package build) new hard links kept their
+file in the /.l2s of that root. Renaming or deleting the root then broke
+them, also for names in a directory bound into it from outside. The store
+is now the first root's, as SysV IPC's directory is. Links made before stay
+where they are.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01BkVxNRLzGqcEYFeGH15ecY
+---
+ src/l2s.c       | 11 ++++++-----
+ tests/chroot.py | 23 +++++++++++++++++++++++
+ tests/mounts.py | 21 +++++++++++++++++++++
+ 3 files changed, 50 insertions(+), 5 deletions(-)
+
+diff --git a/src/l2s.c b/src/l2s.c
+index ce77935..45198c2 100644
+--- a/src/l2s.c
++++ b/src/l2s.c
+@@ -9,8 +9,8 @@
+  * Link contents are host paths. A link shows as the file itself to stat(),
+  * with the count as its number of links.
+  *
+- * New chains keep their intermediate and file in the rootfs's /.l2s, named
+- * after the inode, so a link never adds or renames entries in the directory
++ * New chains keep their intermediate and file in the /.l2s of the first root,
++ * which outlives one chroot() makes (bwrap's, a build's), named after the inode, so a link never adds or renames entries in the directory
+  * linked from: copies with hard links (cp -al, rsync -H, pressure-vessel)
+  * walk it as they link. Where the rootfs is another filesystem, the chain
+  * stays beside the file, as proot made it.
+@@ -233,11 +233,12 @@ static long add_name(const char* old, const char* new) {
+         if ((r = change_count(intermediate, 1)) < 0) return r;
+     } else {
+         char store[PATH_MAX], ino[24];
+-        long n = cfg.root_length + (long) sizeof("/" STORE "/") - 1;
++        long root = length_of(cfg.ipc) - 16; /* without its "/tmp/.burrow-ipc" */
++        long n = root + (long) sizeof("/" STORE "/") - 1;
+         format_unsigned(ino, st.ino);
+         if (n < PATH_MAX) {
+-            memcpy(store, cfg.root, cfg.root_length);
+-            memcpy(store + cfg.root_length, "/" STORE "/", n - cfg.root_length + 1);
++            memcpy(store, cfg.ipc, root);
++            memcpy(store + root, "/" STORE "/", n - root + 1);
+             r = new_chain(old, store, n, ino, intermediate, final);
+             if (r == -ENOENT && sys(NR_mkdirat, AT_FDCWD, store, 0700, 0) == 0)
+                 r = new_chain(old, store, n, ino, intermediate, final);
+diff --git a/tests/chroot.py b/tests/chroot.py
+index c18e0d4..a46c84e 100644
+--- a/tests/chroot.py
++++ b/tests/chroot.py
+@@ -97,5 +97,28 @@ if pid == 0:
+     os._exit(0 if at not in (None, ctypes.c_void_p(-1).value) and ctypes.string_at(at, 6) == b"shared" else 1)
+ ok(os.waitpid(pid, 0)[1] == 0, "SysV shm of the first root after chroot")
+ libc.shmctl(segment, 0, None)  # IPC_RMID
++# Files hard-linked by a build in a new root: that root renamed, copied, deleted, and links made on in it.
++pid = os.fork()
++if pid == 0:
++    os.chroot(d)
++    os.chdir("/etc")
++    os.link("marker", "second")
++    os.link("second", "third")
++    os.unlink("third")
++    os._exit(0 if os.lstat("marker").st_nlink == 2 and open("second").read() == "inner" else 1)
++ok(os.waitpid(pid, 0)[1] == 0, "hard links made in a new root")
++os.rename(d, d + ".moved")
++d += ".moved"
++try:
++    good = open(d + "/etc/marker").read() == open(d + "/etc/second").read() == "inner"
++except OSError as e:
++    good = False
++ok(good, "and read once that root is renamed")
++pid = os.fork()
++if pid == 0:
++    os.chroot(d)
++    os.unlink("/etc/marker")
++    os._exit(0 if open("/etc/second").read() == "inner" and os.lstat("/etc/second").st_nlink == 1 else 1)
++ok(os.waitpid(pid, 0)[1] == 0, "and in it again")
+ shutil.rmtree(d)
+ sys.exit(1 if fails else 0)
+diff --git a/tests/mounts.py b/tests/mounts.py
+index d8454d7..0ae0dfb 100644
+--- a/tests/mounts.py
++++ b/tests/mounts.py
+@@ -98,6 +98,27 @@ def sandbox():
+ ok(in_child(sandbox), "bindings into a new root, then chroot")
+ 
+ 
++def link_outside():
++    """bwrap's way again: hard links in a directory bound into a root that is deleted afterwards."""
++    os.makedirs(d + "/gone/mnt")
++    if mount(d + "/src", d + "/gone/mnt"):
++        return False
++    os.chroot(d + "/gone")
++    with open("/mnt/one", "w") as f:
++        f.write("kept")
++    os.link("/mnt/one", "/mnt/two")
++    return open("/mnt/two").read() == "kept"
++
++
++good = in_child(link_outside)
++shutil.rmtree(d + "/gone")
++try:
++    good = good and open(d + "/src/one").read() == open(d + "/src/two").read() == "kept"
++except OSError:
++    good = False
++ok(good, "hard links made in a new root outlive it")
++
++
+ def recursive():
+     """A recursive bind takes the bindings below its source along (Flatpak's /dev and /dev/dri)."""
+     os.makedirs(d + "/outer/inner")
+-- 
+2.51.0.windows.2
+

@@ -1,0 +1,102 @@
+From f4f637a36b9f57d478fd98313e43e9ccaaf77263 Mon Sep 17 00:00:00 2001
+From: hypnodroid <iam@aaronherres.com>
+Date: Wed, 30 Dec 2026 18:46:35 -0700
+Subject: [PATCH] linkat() with AT_SYMLINK_FOLLOW: no false ENOENT for a linked
+ name (work in progress, not fully tested)
+
+The name can move to a new file of its chain between the lookup and the
+link. Arch's Python os.link() uses the flag.
+
+Tested on 1cb53ca alone (0 of 6400 failed, 1cb53ca up to 76 %); not built or
+run on top of the handler stack change.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01BkVxNRLzGqcEYFeGH15ecY
+---
+ src/l2s.c          | 13 +++++++------
+ src/trap.c         |  3 ++-
+ tests/hardlinks.py | 15 +++++++++++++++
+ 3 files changed, 24 insertions(+), 7 deletions(-)
+
+diff --git a/src/l2s.c b/src/l2s.c
+index 4ea9cbc..5ed5f6a 100644
+--- a/src/l2s.c
++++ b/src/l2s.c
+@@ -177,7 +177,8 @@ long l2s_dirents(long dirfd, char* buf, long size) {
+ /* The chain whose intermediate or file @host is, which readdir shows: a copy
+  * of the directory with hard links (pressure-vessel's) links them as files,
+  * and making one a link of its own would break the chain. 0 if there is none,
+- * or a negative error. With the lock: a half-done change is finished. */
++ * or a negative error. With the lock: a half-done change is finished, and a
++ * file may have got another count since @host was looked up. */
+ static long resolve_member(const char* host, char* intermediate, char* final) {
+     long n = length_of(host);
+     if (!starts_with(base_name(host), PREFIX) || n + 1 > PATH_MAX) return 0;
+@@ -187,7 +188,7 @@ static long resolve_member(const char* host, char* intermediate, char* final) {
+     if (n <= 5 || host[n - 5] != '.') return 0; /* the file: its intermediate is its name without the count */
+     intermediate[n - 5] = 0;
+     long r = finish_change(intermediate, final);
+-    return r == -ENOENT ? 0 : r < 0 ? r : same(final, host);
++    return r == -ENOENT ? 0 : r < 0 ? r : same(final, host) || missing(host);
+ }
+ 
+ long l2s_stat(const char* host, struct kstat* st) {
+@@ -299,11 +300,11 @@ static long new_chain(const char* old, const char* dir, long dir_length, const c
+ static long add_name(const char* old, const char* new) {
+     char intermediate[PATH_MAX], final[PATH_MAX];
+     struct kstat st;
+-    long r = sys(NR_newfstatat, AT_FDCWD, old, &st, AT_SYMLINK_NOFOLLOW);
+-    if (r < 0) return r;
+-    if ((st.mode & S_IFMT) == S_IFDIR) return -EPERM;
+-    int linked = (st.mode & S_IFMT) == S_IFLNK && resolve_link(old, intermediate, final);
++    long found = sys(NR_newfstatat, AT_FDCWD, old, &st, AT_SYMLINK_NOFOLLOW), r = 0;
++    if (found == 0 && (st.mode & S_IFMT) == S_IFDIR) return -EPERM;
++    int linked = found == 0 && (st.mode & S_IFMT) == S_IFLNK && resolve_link(old, intermediate, final);
+     if (!linked && (r = resolve_member(old, intermediate, final)) < 0) return r;
++    if (!linked && r == 0 && found < 0) return found;
+     if (linked || r > 0) {
+         if ((r = change_count(intermediate, 1)) < 0) return r;
+     } else {
+diff --git a/src/trap.c b/src/trap.c
+index 04ac811..3597bf9 100644
+--- a/src/trap.c
++++ b/src/trap.c
+@@ -1361,7 +1361,8 @@ static long emulate(long nr, const uint64_t* x) {
+         r = host_path((long) (int) x[2], (const char*) x[3], 0, to);
+         if (r < 0) return r;
+         r = sys6(NR_linkat, AT_FDCWD, (long) from, AT_FDCWD, (long) to, flags & AT_SYMLINK_FOLLOW, 0);
+-        return r == -EACCES || r == -EPERM ? l2s_link(from, to) : r;
++        /* ENOENT: the file of a faked hard link, renamed since by another link. */
++        return r == -EACCES || r == -EPERM || (r == -ENOENT && l2s_target(from)) ? l2s_link(from, to) : r;
+     }
+     case NR_renameat:
+     case NR_renameat2: {
+diff --git a/tests/hardlinks.py b/tests/hardlinks.py
+index 0afa565..d707cb8 100644
+--- a/tests/hardlinks.py
++++ b/tests/hardlinks.py
+@@ -304,6 +304,21 @@ for style in ["new"] + (["proot"] if host is not None else []):
+     ok(stat_error == errno.ENOENT and seconds < 16, style + ": stat after a kill waits for the lock once: %d" % stat_error)
+     ok(e == errno.ENOENT and not os.path.lexists(middle + ".0002") and read("a") == "KEEP", style + ": O_CREAT after a kill, the lock taken: %d" % e)
+ 
++    # A link to what the name leads to: the stored file, which another link renames.
++    make(style)
++    children = []
++    for child in range(4):
++        pid = os.fork()
++        if pid == 0:
++            wrong = 0
++            for i in range(100):
++                wrong += libc.linkat(-100, b"a", -100, b"p%d" % child, 0x400) != 0  # AT_SYMLINK_FOLLOW
++                error_of(os.unlink, "p%d" % child)
++            os._exit(wrong)
++        children.append(pid)
++    wrong = sum(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]) for pid in children)
++    ok(wrong == 0 and whole("b", "a"), style + ": four processes link with AT_SYMLINK_FOLLOW: %d of 400 failed" % wrong)
++
+     # A file that gets its first link has its name all the time.
+     make(style)
+     pid = os.fork()
+-- 
+2.51.0.windows.2
+

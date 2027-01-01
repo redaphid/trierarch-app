@@ -1,0 +1,120 @@
+From c4fd86b0a7b1e8457840144734985ea5ed29d214 Mon Sep 17 00:00:00 2001
+From: hypnodroid <iam@aaronherres.com>
+Date: Wed, 30 Dec 2026 16:05:25 -0700
+Subject: [PATCH] Hard links: never replace a stored file
+
+A new chain took a suffix whose intermediate leads to nothing, be it that
+its file is missing or a symlink to nothing, and moved its file onto the
+.0002 there. link() then failed with EEXIST and removed that intermediate,
+and after the next link() the old names opened the new file. It also took
+the place of a file whose intermediate is gone, as a kill can leave it.
+Now neither may exist.
+
+A changed count could replace such a file too. The count stays as it is
+then, and link() is EMLINK.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01BkVxNRLzGqcEYFeGH15ecY
+---
+ src/l2s.c          | 10 ++++++----
+ tests/hardlinks.py | 43 +++++++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 49 insertions(+), 4 deletions(-)
+
+diff --git a/src/l2s.c b/src/l2s.c
+index 3e436a0..c5e1be4 100644
+--- a/src/l2s.c
++++ b/src/l2s.c
+@@ -195,6 +195,7 @@ static long change_count(const char* intermediate, long by) {
+         return sys(NR_unlinkat, AT_FDCWD, final, 0, 0);
+     }
+     with_count(final, count, next);
++    if (!missing(next)) return -EMLINK; /* a stored file that lost its intermediate */
+     long r = sys(NR_symlinkat, next, AT_FDCWD, fresh, 0);
+     if (r < 0) return r;
+     if ((r = sys(NR_renameat, AT_FDCWD, final, AT_FDCWD, next)) == 0)
+@@ -230,15 +231,16 @@ static long new_chain(const char* old, const char* dir, long dir_length, const c
+     memcpy(intermediate, dir, dir_length);
+     memcpy(intermediate + dir_length, PREFIX, sizeof(PREFIX) - 1);
+     memcpy(intermediate + dir_length + sizeof(PREFIX) - 1, name, length_of(name));
+-    /* The first free suffix; a dangling intermediate counts as free. */
++    /* The first suffix without an intermediate, which may lead to nothing, and
++     * without a file, which may have lost its intermediate: names can need both. */
+     for (long suffix = 1;; suffix++) {
+         if (suffix == 1000) return -EPERM;
+         memcpy(intermediate + n, "0000", 5);
+         with_count(intermediate, suffix, intermediate);
+-        if (sys(NR_faccessat, AT_FDCWD, (long) intermediate, 0, 0) == -ENOENT) break;
++        memcpy(final, intermediate, n + 4);
++        memcpy(final + n + 4, ".0002", 6);
++        if (missing(intermediate) && missing(final)) break;
+     }
+-    memcpy(final, intermediate, n + 4);
+-    memcpy(final + n + 4, ".0002", 6);
+     return sys(NR_renameat, AT_FDCWD, (long) old, AT_FDCWD, (long) final);
+ }
+ 
+diff --git a/tests/hardlinks.py b/tests/hardlinks.py
+index f177336..571b399 100644
+--- a/tests/hardlinks.py
++++ b/tests/hardlinks.py
+@@ -3,6 +3,7 @@
+ import ctypes
+ import errno
+ import fcntl
++import glob
+ import os
+ import resource
+ import shutil
+@@ -233,7 +234,49 @@ for style in ["new"] + (["proot"] if host is not None else []):
+         ok(read("a") == read("b") == read("x") == "KEEP" and os.stat("a").st_nlink == (4 if half else 3) and not os.path.lexists(fresh),
+            style + ": a change that a kill left " + ("half done" if half else "at its start"))
+ 
++
++def clear(middle):
++    for path in glob.glob(middle + "*"):
++        os.unlink(path)
++
++
++def stored(count, content):
++    """What a kill or damage leaves: a stored file with @count, under the name that n's inode gives the chain n will get."""
++    make("new")
++    middle = "/.l2s/.l2s.%d0001" % os.lstat("n").st_ino
++    if content is None:
++        os.symlink("nowhere", middle + ".%04d" % count)
++    else:
++        with open(middle + ".%04d" % count, "w") as f:
++            f.write(content)
++    return middle
++
++
+ if host is not None:
++    middle = stored(2, "STORED")
++    e = error_of(os.link, "n", "n2")
++    ok(e == 0 and read(middle + ".0002") == "STORED" and read("n") == read("n2") == "NEW", "a new chain beside a stored file without its intermediate: %d" % e)
++    clear(middle)
++
++    middle = stored(2, None)
++    os.symlink(host + middle + ".0002", middle)
++    os.symlink(host + middle, "old")
++    e = error_of(os.link, "n", "n2")
++    ok(e == 0 and read("old") == "ENOENT" and os.lstat("old").st_nlink == 2 and read("n") == read("n2") == "NEW", "a new chain beside that of a dangling symlink: %d" % e)
++    clear(middle)
++
++    middle = stored(2, "STORED")
++    os.symlink(host + middle + ".0003", middle)
++    os.symlink(host + middle, "old")
++    errors = [error_of(os.link, "n", "n2"), error_of(os.link, "n", "n3")]
++    ok(errors == [0, 0] and read(middle + ".0002") == "STORED" and read("old") == "ENOENT" and read("n3") == "NEW", "a new chain beside a dangling intermediate: %s" % errors)
++    clear(middle)
++
++    middle = stored(3, "STORED")
++    errors = [error_of(os.link, "n", "n2"), error_of(os.link, "n", "n3")]
++    ok(errors == [0, errno.EMLINK] and read(middle + ".0003") == "STORED" and read("n") == read("n2") == "NEW", "a count that a stored file has: %s" % errors)
++    clear(middle)
++
+     make("proot")
+     os.rename(".l2s.a0001.0002", ".l2s.a0001.9999")
+     os.unlink(".l2s.a0001")
+-- 
+2.51.0.windows.2
+

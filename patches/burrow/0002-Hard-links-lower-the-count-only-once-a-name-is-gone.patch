@@ -1,0 +1,404 @@
+From d2f1af27a0ffb110812d6f150c396800f371df3c Mon Sep 17 00:00:00 2001
+From: hypnodroid <iam@aaronherres.com>
+Date: Wed, 30 Dec 2026 13:42:35 -0700
+Subject: [PATCH 2/4] Hard links: lower the count only once a name is gone
+
+A faked hard link's count went down before the unlink() or rename() that
+takes the name, and stayed down when that failed. The next names to go then
+took the file along while others were left. GNU mv asks for
+RENAME_NOREPLACE first, so each "mv new b" over a hard-linked b lost one.
+The same with -n, a missing or wrong source, no permission, an exchange,
+and a rename() of a name to itself, which does nothing.
+
+Now the name goes first, then the count, and with the last name the file.
+What fails between leaves the count too high, which only costs space.
+
+The count changes in one place, change_count(): the new intermediate is
+made before anything is renamed, so that a full disk leaves the chain as it
+was, and takes the old one's place in one step. Processes that link the
+same file at once wait for each other's step; they lost the file before.
+The 10000th name is EMLINK: its count was 0000.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01BkVxNRLzGqcEYFeGH15ecY
+---
+ src/burrow.h       |   3 +-
+ src/l2s.c          |  57 +++++++++-----
+ src/trap.c         |  50 +++++++-----
+ tests/hardlinks.py | 186 +++++++++++++++++++++++++++++++++++++++++++++
+ 4 files changed, 257 insertions(+), 39 deletions(-)
+ create mode 100644 tests/hardlinks.py
+
+diff --git a/src/burrow.h b/src/burrow.h
+index ab09ac3..c9fc7f0 100644
+--- a/src/burrow.h
++++ b/src/burrow.h
+@@ -323,7 +323,8 @@ long proc_statx(struct kstatx* stx);
+ int l2s_stat(const char* host, struct kstat* st);
+ int l2s_statx(const char* host, long flags, long mask, struct kstatx* stx);
+ long l2s_link(const char* old, const char* new);
+-long l2s_unlinked(const char* host);
++int l2s_name(const char* host, char* intermediate); /* whether @host is a faked hard link, and its chain's intermediate */
++void l2s_unlinked(const char* intermediate);        /* once a name of that chain is gone: one link less */
+ int l2s_target(const char* t); /* whether the symlink content @t names a faked hard link */
+ int l2s_file(const char* host, char* final); /* the file of the faked hard link @host, if it is one */
+ long l2s_dirents(long dirfd, char* buf, long size); /* getdents64() entries of faked hard links as files */
+diff --git a/src/l2s.c b/src/l2s.c
+index 5aad37a..55c1617 100644
+--- a/src/l2s.c
++++ b/src/l2s.c
+@@ -130,21 +130,43 @@ int l2s_statx(const char* host, long flags, long mask, struct kstatx* stx) {
+     return 1;
+ }
+ 
+-long l2s_unlinked(const char* host) {
+-    char intermediate[PATH_MAX], final[PATH_MAX], next[PATH_MAX];
+-    struct kstat st;
+-    if (sys(NR_newfstatat, AT_FDCWD, host, &st, AT_SYMLINK_NOFOLLOW) < 0 || (st.mode & S_IFMT) != S_IFLNK) return 0;
+-    if (!resolve_link(host, intermediate, final)) return 0;
+-    long count = count_of(final) - 1;
+-    long r;
+-    if (count > 0) {
++int l2s_name(const char* host, char* intermediate) {
++    char final[PATH_MAX];
++    return resolve_link(host, intermediate, final);
++}
++
++/* Adds @by to the count of the chain of @intermediate; the file goes with its
++ * last name. The new intermediate exists before the file is renamed, so that a
++ * full disk changes nothing, and replaces the old one in one step. Another
++ * thread may be between the two: its file is there under the next count soon. */
++static long change_count(const char* intermediate, long by) {
++    char final[PATH_MAX], next[PATH_MAX], fresh[PATH_MAX];
++    long dir = base_name(intermediate) - intermediate, r = -ENOENT;
++    if (dir + 32 > PATH_MAX) return -ENAMETOOLONG;
++    memcpy(fresh, intermediate, dir);
++    memcpy(fresh + dir, ".l2s~", 5);
++    format_unsigned(fresh + dir + 5, (uint64_t) sys(NR_gettid, 0, 0, 0, 0));
++    for (int tries = 0; r == -ENOENT && tries < 100; tries++) {
++        long n = read_link(intermediate, final);
++        if (n <= 5 || final[n - 5] != '.') continue;
++        long count = count_of(final) + by;
++        if (count > 9999) return -31 /* EMLINK */;
++        if (count <= 0) {
++            sys(NR_unlinkat, AT_FDCWD, intermediate, 0, 0);
++            return sys(NR_unlinkat, AT_FDCWD, final, 0, 0);
++        }
+         with_count(final, count, next);
+-        if ((r = sys(NR_renameat, AT_FDCWD, final, AT_FDCWD, next)) < 0) return r;
+-        sys(NR_unlinkat, AT_FDCWD, intermediate, 0, 0);
+-        return sys(NR_symlinkat, next, AT_FDCWD, intermediate, 0);
++        sys(NR_unlinkat, AT_FDCWD, fresh, 0, 0); /* of a killed thread */
++        if ((r = sys(NR_symlinkat, next, AT_FDCWD, fresh, 0)) < 0) return r;
++        if ((r = sys(NR_renameat, AT_FDCWD, final, AT_FDCWD, next)) == 0)
++            return sys(NR_renameat, AT_FDCWD, fresh, AT_FDCWD, intermediate);
++        sys(NR_unlinkat, AT_FDCWD, fresh, 0, 0);
+     }
+-    sys(NR_unlinkat, AT_FDCWD, intermediate, 0, 0);
+-    return sys(NR_unlinkat, AT_FDCWD, final, 0, 0);
++    return r;
++}
++
++void l2s_unlinked(const char* intermediate) {
++    change_count(intermediate, -1);
+ }
+ 
+ /* Moves @old to the file of a new chain named after @name in the directory
+@@ -169,17 +191,14 @@ static long new_chain(const char* old, const char* dir, long dir_length, const c
+ }
+ 
+ long l2s_link(const char* old, const char* new) {
+-    char intermediate[PATH_MAX], final[PATH_MAX], next[PATH_MAX];
++    char intermediate[PATH_MAX], final[PATH_MAX];
+     struct kstat st;
+     long r = sys(NR_newfstatat, AT_FDCWD, old, &st, AT_SYMLINK_NOFOLLOW);
+     if (r < 0) return r;
+     if ((st.mode & S_IFMT) == S_IFDIR) return -EPERM;
+     if (((st.mode & S_IFMT) == S_IFLNK && resolve_link(old, intermediate, final)) ||
+         resolve_member(old, intermediate, final)) {
+-        with_count(final, count_of(final) + 1, next);
+-        if ((r = sys(NR_renameat, AT_FDCWD, final, AT_FDCWD, next)) < 0) return r;
+-        sys(NR_unlinkat, AT_FDCWD, intermediate, 0, 0);
+-        if ((r = sys(NR_symlinkat, next, AT_FDCWD, intermediate, 0)) < 0) return r;
++        if ((r = change_count(intermediate, 1)) < 0) return r;
+     } else {
+         char store[PATH_MAX], ino[24];
+         long n = cfg.root_length + (long) sizeof("/" STORE "/") - 1;
+@@ -202,6 +221,6 @@ long l2s_link(const char* old, const char* new) {
+         }
+     }
+     r = sys(NR_symlinkat, intermediate, AT_FDCWD, new, 0);
+-    if (r < 0) l2s_unlinked(old);
++    if (r < 0) change_count(intermediate, -1);
+     return r;
+ }
+diff --git a/src/trap.c b/src/trap.c
+index 03903a9..d516757 100644
+--- a/src/trap.c
++++ b/src/trap.c
+@@ -1239,6 +1239,25 @@ static long do_chroot(const char* path) {
+ 
+ /* -- Dispatch ------------------------------------------------------------------------------- */
+ 
++static long remove_name(char* host, long flags) {
++    long r = sys(NR_unlinkat, AT_FDCWD, host, flags, 0);
++    if (r != -EACCES || id(FSUID) != 0) return r;
++    /* Root removes from read-only directories too (rm -rf of Go's module cache). */
++    long slash = length_of(host);
++    while (slash > 0 && host[slash] != '/') slash--;
++    if (slash == 0) return r;
++    host[slash] = 0;
++    struct kstat st;
++    if (sys(NR_newfstatat, AT_FDCWD, host, &st, 0) < 0 || st.uid != cfg.real_uid || (st.mode & 0300) == 0300 ||
++        sys(NR_fchmodat, AT_FDCWD, host, (st.mode & 07777) | 0300, 0) < 0)
++        return r;
++    host[slash] = '/';
++    r = sys(NR_unlinkat, AT_FDCWD, host, flags, 0);
++    host[slash] = 0;
++    sys(NR_fchmodat, AT_FDCWD, host, st.mode & 07777, 0);
++    return r;
++}
++
+ static long emulate(long nr, const uint64_t* x) {
+     long dirfd = (long) (int) x[0];
+     const char* path = (const char*) x[1];
+@@ -1301,22 +1320,9 @@ static long emulate(long nr, const uint64_t* x) {
+         char host[PATH_MAX];
+         long r = host_path(dirfd, path, 0, host);
+         if (r < 0) return r;
+-        if (!(x[2] & 0x200 /* AT_REMOVEDIR */) && (r = l2s_unlinked(host)) < 0) return r;
+-        r = sys(NR_unlinkat, AT_FDCWD, host, x[2], 0);
+-        if (r != -EACCES || id(FSUID) != 0) return r;
+-        /* Root removes from read-only directories too (rm -rf of Go's module cache). */
+-        long slash = length_of(host);
+-        while (slash > 0 && host[slash] != '/') slash--;
+-        if (slash == 0) return r;
+-        host[slash] = 0;
+-        struct kstat st;
+-        if (sys(NR_newfstatat, AT_FDCWD, host, &st, 0) < 0 || st.uid != cfg.real_uid || (st.mode & 0300) == 0300 ||
+-            sys(NR_fchmodat, AT_FDCWD, host, (st.mode & 07777) | 0300, 0) < 0)
+-            return r;
+-        host[slash] = '/';
+-        r = sys(NR_unlinkat, AT_FDCWD, host, x[2], 0);
+-        host[slash] = 0;
+-        sys(NR_fchmodat, AT_FDCWD, host, st.mode & 07777, 0);
++        char chain[PATH_MAX];
++        int linked = !(x[2] & 0x200 /* AT_REMOVEDIR */) && l2s_name(host, chain);
++        if ((r = remove_name(host, (long) x[2])) == 0 && linked) l2s_unlinked(chain);
+         return r;
+     }
+     case NR_symlinkat: {
+@@ -1351,9 +1357,15 @@ static long emulate(long nr, const uint64_t* x) {
+         char to[PATH_MAX];
+         r = host_path((long) (int) x[2], (const char*) x[3], 0, to);
+         if (r < 0) return r;
+-        /* A faked hard link replaced: one link less. */
+-        if ((r = l2s_unlinked(to)) < 0) return r;
+-        return sys6(NR_renameat2, AT_FDCWD, (long) from, AT_FDCWD, (long) to, nr == NR_renameat ? 0 : (long) x[4], 0);
++        /* A faked hard link replaced: one link less. Not if @from is still
++         * there, being the same name; the other flags than 0 replace none. */
++        long flags = nr == NR_renameat ? 0 : (long) x[4];
++        char chain[PATH_MAX];
++        struct kstat st;
++        int linked = flags == 0 && l2s_name(to, chain);
++        r = sys6(NR_renameat2, AT_FDCWD, (long) from, AT_FDCWD, (long) to, flags, 0);
++        if (r == 0 && linked && sys(NR_newfstatat, AT_FDCWD, from, &st, AT_SYMLINK_NOFOLLOW) == -ENOENT) l2s_unlinked(chain);
++        return r;
+     }
+     case NR_fchmodat: ON_HOST(1, sys(NR_fchmodat, AT_FDCWD, host, x[2], 0));
+     case NR_fchmodat2:
+diff --git a/tests/hardlinks.py b/tests/hardlinks.py
+new file mode 100644
+index 0000000..4a3e3b7
+--- /dev/null
++++ b/tests/hardlinks.py
+@@ -0,0 +1,186 @@
++# Hard links that Android refuses, kept as symlinks with a count (src/l2s.c): a
++# count below the number of names loses the file when some of them go.
++import ctypes
++import errno
++import os
++import shutil
++import subprocess
++import tempfile
++
++fails = 0
++libc = ctypes.CDLL(None, use_errno=True)
++NOREPLACE, EXCHANGE = 1, 2
++
++
++def ok(cond, what):
++    global fails
++    print(("ok   " if cond else "FAIL ") + what)
++    fails += not cond
++
++
++def error_of(f, *args):
++    try:
++        f(*args)
++    except OSError as e:
++        return e.errno
++    return 0
++
++
++def renameat2(old, new, flags):
++    if libc.renameat2(-100, old.encode(), -100, new.encode(), flags) < 0:
++        raise OSError(ctypes.get_errno(), "renameat2")
++
++
++def read(path):
++    try:
++        with open(path) as f:
++            return f.read()
++    except OSError as e:
++        return errno.errorcode[e.errno]
++
++
++top = os.path.realpath(tempfile.mkdtemp(prefix="burrow-hardlinks."))
++os.chdir(top)
++
++
++def host_prefix():
++    """The rootfs on the host, None where the kernel makes real links: what an intermediate holds is a host path."""
++    with open("probe", "w"):
++        pass
++    os.link("probe", "probe2")
++    name = "/.l2s/.l2s.%d0001" % os.lstat("probe").st_ino
++    if not os.path.isdir("/.l2s") or not os.path.lexists(name):
++        return None
++    fd = os.open(name, os.O_PATH | os.O_NOFOLLOW)
++    target = os.readlink("", dir_fd=fd)
++    os.close(fd)
++    return target[:target.rindex("/.l2s/")]
++
++
++host = host_prefix()
++
++
++def make(style, count=2):
++    """An empty directory with a, b (and c...) as names of one file, and n, another file."""
++    os.chdir(top)
++    shutil.rmtree("w", ignore_errors=True)
++    os.mkdir("w")
++    os.chdir("w")
++    names = "abcdefgh"[:count]
++    if style == "new":
++        with open("a", "w") as f:
++            f.write("KEEP")
++        for n in names[1:]:
++            os.link("a", n)
++    else:  # as proot left it: all beside the first name
++        here = host + os.getcwd()
++        with open(".l2s.a0001.%04d" % count, "w") as f:
++            f.write("KEEP")
++        os.symlink("%s/.l2s.a0001.%04d" % (here, count), ".l2s.a0001")
++        for n in names:
++            os.symlink(here + "/.l2s.a0001", n)
++    with open("n", "w") as f:
++        f.write("NEW")
++
++
++def whole(*names):
++    """Whether these are all the names of the file, by its count too, and the last one keeps it when the others go."""
++    if any(read(n) != "KEEP" or os.lstat(n).st_nlink != len(names) for n in names):
++        return False
++    for n in names[:-1]:
++        os.unlink(n)
++    return read(names[-1]) == "KEEP" and os.lstat(names[-1]).st_nlink == 1
++
++
++def as_user(f):
++    """error_of(f) for a user who may not write here."""
++    pid = os.fork()
++    if pid == 0:
++        os.seteuid(1000)
++        os._exit(error_of(f))
++    return os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
++
++
++for style in ["new"] + (["proot"] if host is not None else []):
++    make(style)
++    e = error_of(renameat2, "n", "b", NOREPLACE)
++    ok(e == errno.EEXIST and read("n") == "NEW" and whole("b", "a"), style + ": RENAME_NOREPLACE onto a hard link")
++    make(style)
++    subprocess.run(["mv", "-n", "n", "b"], stderr=subprocess.DEVNULL)
++    ok(whole("b", "a"), style + ": mv -n onto a hard link")
++    make(style)
++    subprocess.run(["mv", "n", "b"], check=True)
++    ok(read("b") == "NEW" and whole("a"), style + ": mv onto a hard link")
++    make(style, 3)
++    os.rename("n", "b")
++    ok(read("b") == "NEW" and whole("a", "c"), style + ": rename onto one of three")
++    make(style)
++    ok(error_of(os.rename, "none", "b") == errno.ENOENT and whole("b", "a"), style + ": rename of a missing file onto a hard link")
++    make(style)
++    os.mkdir("d")
++    ok(error_of(os.rename, "d", "b") == errno.ENOTDIR and whole("b", "a"), style + ": rename of a directory onto a hard link")
++    make(style)
++    os.rename("b", "b")
++    os.rename("b", "../w/./b")
++    ok(whole("b", "a"), style + ": rename of a hard link to itself")
++    make(style)
++    renameat2("n", "b", EXCHANGE)
++    ok(read("b") == "NEW" and whole("n", "a"), style + ": RENAME_EXCHANGE with a hard link")
++    make(style)
++    ok(error_of(renameat2, "n", "b", 64) == errno.EINVAL and whole("b", "a"), style + ": renameat2 with an unknown flag")
++    make(style)
++    os.rename("b", "moved")
++    ok(whole("moved", "a"), style + ": rename of a hard link")
++    make(style)
++    ok(error_of(os.link, "a", "n") == errno.EEXIST and error_of(os.link, "a", "none/x") == errno.ENOENT and whole("b", "a"),
++       style + ": link onto a name, and into no directory")
++    make(style)
++    ok(error_of(os.link, "n", "a") == errno.EEXIST and os.stat("n").st_nlink == 1 and read("n") == "NEW" and whole("b", "a"),
++       style + ": link of another file onto a hard link")
++    make(style)
++    ok(error_of(os.unlink, "b/") == errno.ENOTDIR and error_of(os.rmdir, "b") == errno.ENOTDIR and whole("b", "a"),
++       style + ": unlink with a slash, rmdir")
++    make(style)
++    os.chmod(".", 0o555)
++    errors = [as_user(lambda: os.unlink("b")), as_user(lambda: os.rename("n", "b")), as_user(lambda: os.link("a", "x"))]
++    os.chmod(".", 0o755)
++    ok(errors == [errno.EACCES] * 3 and whole("b", "a"), style + ": unlink, rename and link without permission: " + str(errors))
++    make(style, 3)
++    os.chmod(".", 0o555)
++    e = error_of(os.unlink, "b")  # as root
++    os.chmod(".", 0o755)
++    # A chain in that directory keeps its count: too high, which loses nothing.
++    ok(e == 0 and (whole("c", "a") if style == "new" else os.unlink("c") is None and read("a") == "KEEP" and os.stat("a").st_nlink == 2),
++       style + ": root's unlink in a read-only directory")
++
++    # Names of one file made and removed by several processes at once.
++    make(style)
++    children = []
++    for child in range(4):
++        pid = os.fork()
++        if pid == 0:
++            for i in range(100):
++                if error_of(os.link, "a", "p%d" % child) == 0:
++                    error_of(os.unlink, "p%d" % child)
++            os._exit(0)
++        children.append(pid)
++    for pid in children:
++        os.waitpid(pid, 0)
++    left = sorted(n for n in os.listdir(".") if n.startswith("p"))
++    ok(read("a") == read("b") == "KEEP" and os.stat("a").st_nlink >= 2 + len(left),
++       style + ": four processes linking: %s, %s left, %s links" % (read("a"), left, os.path.exists("a") and os.stat("a").st_nlink))
++
++if host is not None:
++    make("proot")
++    os.rename(".l2s.a0001.0002", ".l2s.a0001.9999")
++    os.unlink(".l2s.a0001")
++    os.symlink(host + os.getcwd() + "/.l2s.a0001.9999", ".l2s.a0001")
++    ok(error_of(os.link, "a", "x") == errno.EMLINK and os.unlink("b") is None and read("a") == "KEEP", "more links than the count can hold")
++    make("new")
++    inode = os.lstat("a").st_ino
++    os.unlink("a")
++    os.unlink("b")
++    ok(not [n for n in os.listdir("/.l2s") if n.startswith(".l2s~") or os.lstat("/.l2s/" + n).st_ino == inode], "the last name takes the file along")
++os.chdir("/")
++shutil.rmtree(top)
++raise SystemExit(fails != 0)
+-- 
+2.51.0.windows.2
+

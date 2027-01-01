@@ -1,0 +1,203 @@
+From 37179cb57f7557db284910ad6b1354f7a624b753 Mon Sep 17 00:00:00 2001
+From: hypnodroid <iam@aaronherres.com>
+Date: Wed, 30 Dec 2026 18:46:22 -0700
+Subject: [PATCH] Handler stacks: map one when all 32 are taken (work in
+ progress, not fully tested)
+
+With more than 32 threads in emulated calls the handler ran on the guest's
+own signal stack and wrote past its end (Go's are 32 KB). It now maps a stack
+for that call. A live vfork child also keeps its stack: an owner counts as
+gone only if it no longer sees our memory. A call of Burrow's own that the
+guest's filter traps is answered before a stack is claimed.
+
+Not run yet: the test suite, a held lock with many waiters, a regression test.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01BkVxNRLzGqcEYFeGH15ecY
+---
+ src/trap.c | 129 ++++++++++++++++++++++++++++++++---------------------
+ 1 file changed, 79 insertions(+), 50 deletions(-)
+
+diff --git a/src/trap.c b/src/trap.c
+index ac44351..04ac811 100644
+--- a/src/trap.c
++++ b/src/trap.c
+@@ -281,13 +281,6 @@ static long do_sigprocmask(uint64_t* mask, long how, const uint64_t* set, uint64
+  * Android's, or a kill(). */
+ static void foreign(int sig, struct ksiginfo* info, struct kucontext* uc) {
+     uintptr_t h = guest_sigsys.handler;
+-    if (info->code == SYS_SECCOMP && info->call_addr == (uintptr_t) burrow_gadget + 4) {
+-        /* Burrow's own call, which the guest's filter traps (Chromium's
+-         * sandboxed processes trap openat2): it fails, as if missing,
+-         * instead of crashing the guest. */
+-        uc->mcontext.regs[0] = (uint64_t) -ENOSYS;
+-        return;
+-    }
+     if (info->code == SYS_SECCOMP && info->errno_ == 0) {
+         /* Android's app policy traps with a bare SECCOMP_RET_TRAP. */
+         uint64_t* x = uc->mcontext.regs;
+@@ -1639,44 +1632,72 @@ static __attribute__((noinline)) void on_sigsys(int sig, struct ksiginfo* info,
+ 
+ /* The handler needs tens of KB, more than the signal stacks guests set up
+  * (Firefox's threads: 20 KB, Go's: 32 KB), so it runs on one of these, owned
+- * by a thread id. When the thread has a sigaltstack, the stack is also its
+- * sigaltstack meanwhile: a nested signal (a trapped syscall in a guest SIGSYS
+- * handler) must go below it, not at the top of the guest's sigaltstack, where
+- * the outer frame lives. Without one, a nested signal goes below it anyway. */
++ * by a thread id, or on one mapped for the call when all are taken: it never
++ * waits for one, as their owners may block without end. When the thread has a
++ * sigaltstack, the stack is also its sigaltstack meanwhile: a nested signal (a
++ * trapped syscall in a guest SIGSYS handler) must go below it, not at the top
++ * of the guest's sigaltstack, where the outer frame lives. Without one, a
++ * nested signal goes below it anyway. */
+ #define STACKS 32
+ #define STACK_SIZE (128 * 1024)
+-static char* stacks;
+-static int stack_owner[STACKS];
+ 
+ struct kstack {
+     void* sp;
+     int flags;
+     size_t size;
+ };
+-static struct kstack saved_stack[STACKS]; /* the guest's sigaltstack, per stack of ours in use */
+-static char stack_switched[STACKS];
+ 
+-extern void burrow_call_on_stack(long a, void* b, void* c, void* fn, char* top);
++struct own_stack {
++    char space[STACK_SIZE - sizeof(struct kstack) - 8];
++    struct kstack guest; /* the guest's sigaltstack, which this one replaces */
++    long switched;
++};
++
++static struct own_stack* stacks;
++static int stack_owner[STACKS];
++
++extern void burrow_call_on_stack(long a, void* b, void* c, void* fn, void* top);
++
++/* The slot @at lies in, STACKS or more if none. */
++static unsigned long slot_of(uintptr_t at) { return (at - (uintptr_t) stacks) / STACK_SIZE; }
++
++/* The owner is gone: the parent's thread after a fork, a vfork child that
++ * exec'd. A live vfork child is no thread of ours either, but it sees our
++ * memory. When it cannot be read (a guest's filter), the owner stays. */
++static int owner_gone(long pid, int owner) {
++    if (sys(NR_tgkill, pid, owner, 0, 0) != -ESRCH) return 0;
++    uint64_t mine = ticks(), theirs = 0;
++    struct {
++        void* base;
++        size_t length;
++    } to = {&theirs, sizeof(theirs)}, from = {&mine, sizeof(mine)};
++    long r = sys6(NR_process_vm_readv, owner, (long) &to, 1, (long) &from, 1, 0);
++    return r == -ESRCH || r == -EFAULT || (r == (long) sizeof(mine) && theirs != mine);
++}
+ 
+-static int claim_stack(void) {
++static struct own_stack* claim_stack(uintptr_t sp) {
+     int tid = (int) sys(NR_gettid, 0, 0, 0, 0);
+-    for (int pass = 0; stacks != 0 && pass < 2; pass++) {
+-        for (int i = 0; i < STACKS; i++) {
+-            int free_slot = 0;
+-            if (__atomic_compare_exchange_n(&stack_owner[i], &free_slot, tid, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+-                return i;
+-        }
+-        /* Owners gone: the parent's threads after a fork, a vfork child that
+-         * exec'd. shortcut: a live CLONE_VM child of another process can lose
+-         * its stack here, only when all are taken. */
+-        long pid = sys(NR_getpid, 0, 0, 0, 0);
+-        for (int i = 0; i < STACKS; i++) {
+-            int owner = __atomic_load_n(&stack_owner[i], __ATOMIC_RELAXED);
+-            if (owner != 0 && sys(NR_tgkill, pid, owner, 0, 0) == -ESRCH)
+-                __atomic_compare_exchange_n(&stack_owner[i], &owner, 0, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
++    for (;;) {
++        for (int pass = 0; stacks != 0 && pass < 2; pass++) {
++            for (int i = 0; i < STACKS; i++) {
++                int free_slot = 0;
++                if (__atomic_compare_exchange_n(&stack_owner[i], &free_slot, tid, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
++                    return &stacks[i];
++            }
++            long pid = sys(NR_getpid, 0, 0, 0, 0);
++            for (int i = 0; i < STACKS; i++) {
++                int owner = __atomic_load_n(&stack_owner[i], __ATOMIC_RELAXED);
++                /* Not the one a signal handler that forked still stands on. */
++                if (owner != 0 && slot_of(sp) != (unsigned long) i && owner_gone(pid, owner))
++                    __atomic_compare_exchange_n(&stack_owner[i], &owner, 0, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
++            }
+         }
++        long p = sys6(NR_mmap, 0, STACK_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
++        if (p > 0 || p < -4096) return (struct own_stack*) p;
++        /* No memory: only now wait, for either. */
++        long ms[2] = {0, 1000000};
++        sys(NR_nanosleep, ms, 0, 0, 0);
+     }
+-    return -1;
+ }
+ 
+ /* On a stack of ours, which becomes the sigaltstack. Changed from here: the
+@@ -1684,29 +1705,37 @@ static int claim_stack(void) {
+  * may have put the handler. Signals are blocked until then (sa_mask): one
+  * would go at the top of the guest's sigaltstack, over our frame. Then the
+  * guest's mask is back, so that they interrupt a blocking emulated call. */
+-static void on_our_stack(int sig, struct ksiginfo* info, struct kucontext* uc) {
+-    int slot = (int) (((char*) __builtin_frame_address(0) - stacks) / STACK_SIZE);
+-    struct kstack ours = {stacks + (long) slot * STACK_SIZE, 0, STACK_SIZE};
+-    stack_switched[slot] = !(uc->stack.flags & 2 /* SS_DISABLE */) &&
+-                           sys(NR_sigaltstack, &ours, &saved_stack[slot], 0, 0) == 0;
++static void on_our_stack(struct own_stack* stack, struct ksiginfo* info, struct kucontext* uc) {
++    struct kstack ours = {stack, 0, sizeof(stack->space)};
++    stack->switched = !(uc->stack.flags & 2 /* SS_DISABLE */) &&
++                      sys(NR_sigaltstack, &ours, &stack->guest, 0, 0) == 0;
+     sys(NR_rt_sigprocmask, SIG_SETMASK, &uc->sigmask, 0, 8);
+-    on_sigsys(sig, info, uc);
++    on_sigsys(SIGSYS, info, uc);
+ }
+ 
+ static void on_sigsys_entry(int sig, struct ksiginfo* info, struct kucontext* uc) {
++    (void) sig;
++    if (info->code == SYS_SECCOMP && info->call_addr == (uintptr_t) burrow_gadget + 4) {
++        /* Burrow's own call, which the guest's filter traps (Chromium's
++         * sandboxed processes trap openat2): it fails, as if missing,
++         * instead of crashing the guest. Before claim_stack(), whose calls
++         * may be the ones. */
++        uc->mcontext.regs[0] = (uint64_t) -ENOSYS;
++        return;
++    }
+     uint64_t start = stats ? ticks() : 0;
+-    int slot = claim_stack();
+-    if (slot < 0) {
+-        sys(NR_rt_sigprocmask, SIG_SETMASK, &uc->sigmask, 0, 8);
+-        on_sigsys(sig, info, uc);
+-    } else {
+-        burrow_call_on_stack(sig, info, uc, (void*) on_our_stack, stacks + (long) (slot + 1) * STACK_SIZE);
+-        /* Back off our stack, where the kernel lets the guest's come back. */
+-        if (stack_switched[slot]) {
+-            saved_stack[slot].flags &= ~1; /* SS_ONSTACK, reported only */
+-            sys(NR_sigaltstack, &saved_stack[slot], 0, 0, 0);
+-        }
++    struct own_stack* stack = claim_stack(uc->mcontext.sp);
++    burrow_call_on_stack((long) stack, info, uc, (void*) on_our_stack, &stack->guest);
++    /* Back off our stack, where the kernel lets the guest's come back. */
++    if (stack->switched) {
++        stack->guest.flags &= ~1; /* SS_ONSTACK, reported only */
++        sys(NR_sigaltstack, &stack->guest, 0, 0, 0);
++    }
++    unsigned long slot = slot_of((uintptr_t) stack);
++    if (slot < STACKS) {
+         __atomic_store_n(&stack_owner[slot], 0, __ATOMIC_RELEASE);
++    } else {
++        sys(NR_munmap, stack, STACK_SIZE, 0, 0);
+     }
+     if (stats) count(info, stats->total, start);
+ }
+@@ -1714,7 +1743,7 @@ static void on_sigsys_entry(int sig, struct ksiginfo* info, struct kucontext* uc
+ void install_handler(void) {
+     long p = sys6(NR_mmap, 0, (long) STACKS * STACK_SIZE, PROT_READ | PROT_WRITE,
+                   MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+-    stacks = p < 0 && p > -4096 ? 0 : (char*) p;
++    stacks = p < 0 && p > -4096 ? 0 : (struct own_stack*) p;
+     if (cfg.stats[0]) open_stats();
+     /* SA_ONSTACK: the kernel's frame goes on the guest's sigaltstack if it has
+      * one, not on the thread's stack, which may be a goroutine's few KB. The
+-- 
+2.51.0.windows.2
+

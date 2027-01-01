@@ -1,0 +1,71 @@
+From d5eb342191fd8180e387ae58b830d048dc1912bd Mon Sep 17 00:00:00 2001
+From: hypnodroid <iam@aaronherres.com>
+Date: Wed, 30 Dec 2026 15:27:23 -0700
+Subject: [PATCH 7/8] Hard links: a chain's file may be a symlink to nothing
+
+"Hard links: without the lock, no chain changes" asked for the file with a
+call that follows symlinks. Hard links of a dangling symlink then kept
+their count for good, and a further link() was ENOENT.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01BkVxNRLzGqcEYFeGH15ecY
+---
+ src/l2s.c          | 10 ++++++++--
+ tests/hardlinks.py | 12 ++++++++++++
+ 2 files changed, 20 insertions(+), 2 deletions(-)
+
+diff --git a/src/l2s.c b/src/l2s.c
+index b38021a..0b62d95 100644
+--- a/src/l2s.c
++++ b/src/l2s.c
+@@ -164,6 +164,12 @@ static void unlock_chains(struct l2s_held* h) {
+     sys(NR_rt_sigprocmask, SIG_SETMASK, &h->mask, 0, 8);
+ }
+ 
++/* A chain's file may be a symlink, to nothing even. */
++static int missing(const char* final) {
++    struct kstat st;
++    return sys(NR_newfstatat, AT_FDCWD, final, &st, AT_SYMLINK_NOFOLLOW) == -ENOENT;
++}
++
+ /* Adds @by to the count of the chain of @intermediate; the file goes with its
+  * last name. The new intermediate (.l2s~name0001) exists before the file is
+  * renamed, so that a full disk changes nothing, and replaces the old one in one
+@@ -175,9 +181,9 @@ static long change_count(const char* intermediate, long by) {
+     if (n <= 5 || final[n - 5] != '.') return -ENOENT;
+     memcpy(fresh, intermediate, length_of(intermediate) + 1);
+     fresh[dir + 4] = '~';
+-    if (sys(NR_faccessat, AT_FDCWD, final, 0, 0) == -ENOENT) {
++    if (missing(final)) {
+         n = read_link(fresh, final);
+-        if (n <= 5 || final[n - 5] != '.' || sys(NR_faccessat, AT_FDCWD, final, 0, 0) < 0) return -ENOENT;
++        if (n <= 5 || final[n - 5] != '.' || missing(final)) return -ENOENT;
+         sys(NR_renameat, AT_FDCWD, fresh, AT_FDCWD, intermediate);
+     }
+     sys(NR_unlinkat, AT_FDCWD, fresh, 0, 0); /* of who was killed before the file's rename */
+diff --git a/tests/hardlinks.py b/tests/hardlinks.py
+index 5518974..ca4301a 100644
+--- a/tests/hardlinks.py
++++ b/tests/hardlinks.py
+@@ -180,6 +180,18 @@ for style in ["new"] + (["proot"] if host is not None else []):
+     good = [os.waitpid(pid, 0)[1] for pid in children] == [0] * 4
+     ok(good and whole("b", "a"), style + ": four processes link, unlink and rename at once")
+ 
++    # The file can be a symlink, to nothing even.
++    make(style)
++    os.symlink("nowhere", "s")
++    os.link("s", "s2", follow_symlinks=False)
++    os.link("s2", "s3", follow_symlinks=False)
++    links = [os.lstat("s3").st_nlink]
++    os.unlink("s")
++    links.append(os.lstat("s3").st_nlink)
++    os.rename("n", "s2")
++    links.append(os.lstat("s3").st_nlink)
++    ok(links == [3, 2, 1] and os.path.islink("s3"), style + ": hard links of a dangling symlink: %s" % links)
++
+     if host is None:
+         continue
+     # Somebody has the lock, as a process stopped in a change would: names come and go, no count changes.
+-- 
+2.51.0.windows.2
+
