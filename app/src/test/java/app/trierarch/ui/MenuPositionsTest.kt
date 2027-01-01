@@ -15,6 +15,7 @@ class MenuPositionsTest {
             "cover" to (411 to 960),
             "cover, keyboard open" to (411 to 560),
             "cover, sideways" to (960 to 411),
+            "narrow" to (360 to 780),
         )
         for ((name, area) in screens) {
             val (width, height) = area
