@@ -22,7 +22,7 @@ trierarch import ARCHIVE --name NAME
 trierarch remove NAME
 ```
 
-这些命令要在 Trierarch 内置 shell 中运行，不是随便一个 Android 终端。
+这些命令要在 “Linux rescue” 图标打开的 Android shell 中运行，不是随便一个 Android 终端。
 
 ## 创建和编辑 profile
 

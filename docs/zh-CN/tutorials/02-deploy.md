@@ -41,7 +41,7 @@ Storage，Trierarch 默认不能读取 Download 目录里的 `.tar.xz`，会报�
 open rootfs archive: Permission denied (os error 13)
 ```
 
-先在 Trierarch shell 中把归档下载到 App 私有目录：
+先在 Android shell（“Linux rescue” 图标）中把归档下载到 App 私有目录：
 
 ```sh
 cd ~

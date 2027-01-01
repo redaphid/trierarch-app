@@ -45,7 +45,7 @@ trierarch setup --runtime proot
 
 It downloads and verifies the archive, imports it as `trierarch-arch`, and creates the PRoot Hyprland and Plasma profiles.
 
-To import a different archive manually, download it inside the Trierarch shell. Android scoped storage can
+To import a different archive manually, download it inside the Android shell ("Linux rescue"). Android scoped storage can
 prevent the importer from reading `/sdcard/Download` directly.
 
 ```sh
