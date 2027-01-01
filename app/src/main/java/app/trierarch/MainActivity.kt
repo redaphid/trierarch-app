@@ -178,11 +178,15 @@ class MainActivity : AppCompatActivity() {
 
     /**
      * Opens the profile an intent names, in its `profile` extra or in the
-     * meta-data of the launcher entry that sent it. A running profile is only
-     * shown and a stopped one is started, as `trierarch open` and `run` do.
+     * meta-data of the launcher entry that sent it. An entry that names none
+     * shows Android's shell.
      */
     private fun openRequestedProfile(intent: Intent) {
-        val id = requestedProfile(intent) ?: return
+        requestedProfile(intent)?.let(::openProfile) ?: showAndroidShell()
+    }
+
+    /** Shows a running profile and starts a stopped one, as `trierarch open` and `run` do. */
+    private fun openProfile(id: String) {
         val command = if (terminalViewModel.isProfileRunning(id)) {
             Command.Session.Open(id)
         } else {
@@ -204,6 +208,13 @@ class MainActivity : AppCompatActivity() {
                     .metaData?.getString(META_DATA_PROFILE)
             }.getOrNull()
         }
+
+    /** Leaves a running profile as it is, behind the shell. */
+    private fun showAndroidShell() {
+        terminalViewModel.showInternalShell()
+        showTerminal(DisplaySurface.INTERNAL_SHELL)
+        attachTerminalSession()
+    }
 
     private fun attachTerminalSession() {
         val view = terminalView ?: return
@@ -348,36 +359,30 @@ class MainActivity : AppCompatActivity() {
         window.decorView.post { ViewCompat.requestApplyInsets(window.decorView) }
     }
 
-    private fun actionsFor(surface: DisplaySurface): List<FloatingMenuAction> = when (surface) {
-        DisplaySurface.INTERNAL_SHELL -> emptyList()
-        DisplaySurface.RUNTIME_SHELL -> listOf(returnToShellAction())
-        DisplaySurface.X11 -> listOf(
-            returnToShellAction(),
-            keyboardAction(),
-            desktopImeModeAction(),
-            pointerModeAction(),
-        )
-        DisplaySurface.WAYLAND -> listOf(
-            returnToShellAction(),
-            keyboardAction(),
-            desktopImeModeAction(),
-            pointerModeAction(),
-        )
-    }
+    private fun actionsFor(surface: DisplaySurface): List<FloatingMenuAction> =
+        surface.menu.map { item ->
+            when (item) {
+                MenuItem.BACK_TO_LINUX -> backToLinuxAction()
+                MenuItem.KEYBOARD -> keyboardAction()
+                MenuItem.KEYBOARD_MODE -> desktopImeModeAction()
+                MenuItem.POINTER_MODE -> pointerModeAction()
+            }
+        }
 
-    private fun returnToShellAction() = FloatingMenuAction(
-        id = "return-shell",
-        icon = R.drawable.ic_floating_action_terminal,
-        contentDescription = "Return to Trierarch shell",
+    private fun backToLinuxAction() = FloatingMenuAction(
+        id = "back-to-linux",
+        icon = R.drawable.ic_notification_linux,
+        label = "Back to Linux",
+        contentDescription = "Back to Linux",
     ) {
-        terminalViewModel.showInternalShell()
-        showTerminal(DisplaySurface.INTERNAL_SHELL)
-        attachTerminalSession()
+        linuxProfile(LinuxService.launcherProfile(this), terminalViewModel.runningProfileIds())
+            ?.let(::openProfile)
     }
 
     private fun keyboardAction() = FloatingMenuAction(
         id = "toggle-keyboard",
         icon = R.drawable.ic_floating_action_keyboard,
+        label = "Keyboard",
         contentDescription = "Show or hide Android keyboard",
     ) {
         when (displayedSurface) {
@@ -396,6 +401,7 @@ class MainActivity : AppCompatActivity() {
         } else {
             R.drawable.ic_floating_action_ime_resize
         },
+        label = if (desktopImeMode == DesktopImeMode.OVERLAY) "Keyboard covers" else "Keyboard pushes",
         contentDescription = if (desktopImeMode == DesktopImeMode.OVERLAY) {
             "Keyboard overlays the desktop; switch to resizing it"
         } else {
@@ -412,6 +418,7 @@ class MainActivity : AppCompatActivity() {
         } else {
             R.drawable.ic_floating_action_touchscreen
         },
+        label = if (pointerMode == PointerMode.TOUCHPAD) "Touchpad" else "Touch",
         contentDescription = if (pointerMode == PointerMode.TOUCHPAD) {
             "Touchpad mode; switch to direct touchscreen"
         } else {
@@ -506,12 +513,5 @@ class MainActivity : AppCompatActivity() {
         private const val TAG = "TrierarchSurface"
         private const val KEY_DESKTOP_IME_MODE = "desktop_ime_mode"
         private const val KEY_POINTER_MODE = "pointer_mode"
-    }
-
-    private enum class DisplaySurface {
-        INTERNAL_SHELL,
-        RUNTIME_SHELL,
-        X11,
-        WAYLAND,
     }
 }

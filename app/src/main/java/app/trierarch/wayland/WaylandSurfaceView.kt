@@ -1,6 +1,8 @@
 package app.trierarch.wayland
 
 import android.content.Context
+import android.hardware.display.DisplayManager
+import android.os.Build
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.MotionEvent
@@ -49,6 +51,16 @@ class WaylandSurfaceView(
         }
     }
 
+    // Folding swaps the panel, and with it the rates on offer.
+    private val displays = context.getSystemService(DisplayManager::class.java)
+    private val displayListener = object : DisplayManager.DisplayListener {
+        override fun onDisplayAdded(displayId: Int) = Unit
+        override fun onDisplayRemoved(displayId: Int) = Unit
+        override fun onDisplayChanged(displayId: Int) {
+            if (displayId == display?.displayId) updateAnimationFrameRate()
+        }
+    }
+
     init {
         // A state file left by an earlier session must not pop the keyboard on
         // its own; the bridge replaces it once the guest focuses a text input.
@@ -72,6 +84,7 @@ class WaylandSurfaceView(
     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
         Log.i(TAG, "surfaceChanged surface=${holder.surface.hashCode()} ${width}x$height format=$format valid=${holder.surface.isValid}")
         updateOutputSize(width, height)
+        updateAnimationFrameRate()
     }
 
     override fun surfaceDestroyed(holder: SurfaceHolder) {
@@ -126,6 +139,7 @@ class WaylandSurfaceView(
 
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
+        displays.registerDisplayListener(displayListener, handler)
         post(focusPoll)
     }
 
@@ -136,6 +150,7 @@ class WaylandSurfaceView(
         Log.i(TAG, "attachHostSurface surface=${surface.hashCode()} frame=${holder.surfaceFrame.width()}x${holder.surfaceFrame.height()}")
         VulkanRuntime.ensureConfigured(context)
         WaylandBridge.attachSurface(surface)
+        updateAnimationFrameRate()
         updateOutputSize(holder.surfaceFrame.width(), holder.surfaceFrame.height())
     }
 
@@ -154,6 +169,7 @@ class WaylandSurfaceView(
 
     override fun onDetachedFromWindow() {
         removeCallbacks(focusPoll)
+        displays.unregisterDisplayListener(displayListener)
         inputRouter.cancel(this)
         releasePressedKeys()
         waylandImeSink.close()
@@ -163,6 +179,20 @@ class WaylandSurfaceView(
 
     private fun updateOutputSize(width: Int, height: Int) {
         WaylandBridge.setOutputSize(width, height)
+    }
+
+    /**
+     * Android otherwise guesses a rate from the frames it sees, and a guest that
+     * follows the panel at 60 Hz gives it no reason to leave 60 Hz. The host
+     * asks for the highest while something moves, so that an idle panel can slow down.
+     */
+    private fun updateAnimationFrameRate() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return
+        val display = display ?: return
+        val current = display.mode.toPanelMode()
+        val rate = highestSeamlessRate(current, display.supportedModes.map { it.toPanelMode() })
+        Log.i(TAG, "animation frame rate $rate from $current")
+        WaylandBridge.setFrameRate(rate)
     }
 
     private fun Long.toWaylandTime(): Int = (this and 0x7fff_ffffL).toInt()

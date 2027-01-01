@@ -1,0 +1,295 @@
+From ae50d9e17970def1abd51b8399c121ce564c137f Mon Sep 17 00:00:00 2001
+From: hypnodroid <iam@aaronherres.com>
+Date: Wed, 30 Dec 2026 08:47:09 -0700
+Subject: [PATCH] perf(wayland-host): vote for a frame rate only while
+ animating
+
+Android slows the panel when nobody touches it, and the host follows, so a
+video or scrolling terminal would drop to 30 fps. A vote on the window
+prevents that, but Android counts a visible window with a vote as active
+whether or not it draws, which can keep an idle panel at 120 Hz.
+
+Cast the vote at the fourth frame less than 100 ms after the one before,
+and withdraw it a second after such frames stop. A blinking cursor never
+casts it. The app says which rate, through nativeSetFrameRate.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01BkVxNRLzGqcEYFeGH15ecY
+---
+ wayland-host/src/jni_bridge.c                | 93 ++++++++++++++++++--
+ wayland-host/tests/host/test_dispatch_loop.c | 48 ++++++++++
+ 2 files changed, 136 insertions(+), 5 deletions(-)
+
+diff --git a/wayland-host/src/jni_bridge.c b/wayland-host/src/jni_bridge.c
+index af69a17..7e6fdc2 100644
+--- a/wayland-host/src/jni_bridge.c
++++ b/wayland-host/src/jni_bridge.c
+@@ -14,6 +14,7 @@
+ #include <stdint.h>
+ #include <stdlib.h>
+ #include <string.h>
++#include <time.h>
+ 
+ #define TAG "TrierarchWayland"
+ #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, TAG, __VA_ARGS__)
+@@ -35,6 +36,7 @@ static struct renderer_context *renderer;
+ enum host_command_type {
+     HOST_COMMAND_ATTACH_WINDOW,
+     HOST_COMMAND_OUTPUT_SIZE,
++    HOST_COMMAND_FRAME_RATE,
+     HOST_COMMAND_POINTER_ABSOLUTE,
+     HOST_COMMAND_POINTER_RELATIVE,
+     HOST_COMMAND_POINTER_BUTTON,
+@@ -52,6 +54,7 @@ struct host_command {
+     union {
+         struct { ANativeWindow *window; } attach_window;
+         struct { int width, height; } output_size;
++        struct { float rate; } frame_rate;
+         struct { float x, y; uint32_t time_ms; } pointer_move;
+         struct { int button; bool pressed; uint32_t time_ms; } pointer_button;
+         struct { float x, y; uint32_t source, time_ms; } pointer_scroll;
+@@ -97,11 +100,62 @@ static struct host_command *new_command(enum host_command_type type) {
+     return command;
+ }
+ 
++/* The rate Android is asked to show an animation at.  It keeps the panel there
++ * for as long as the vote stands, drawn to or not, so the vote is cast once
++ * frames come steadily and withdrawn once they stop.  A blinking cursor or a
++ * clock is not an animation.  All of this belongs to the dispatch thread. */
++#define STEADY_FRAME_GAP_NS 100000000ULL
++#define STEADY_FRAMES 4
++#define VOTE_HOLD_NS 1000000000ULL
++
++static int32_t (*set_window_frame_rate)(ANativeWindow *, float, int8_t);
++static float animation_rate;
++static bool frame_rate_voted;
++static int steady_frames;
++static uint64_t last_frame_ns;
++static uint64_t last_steady_ns;
++
++static uint64_t monotonic_now_ns(void) {
++    struct timespec now;
++    clock_gettime(CLOCK_MONOTONIC, &now);
++    return (uint64_t)now.tv_sec * 1000000000ULL + (uint64_t)now.tv_nsec;
++}
++
++/* Zero leaves the choice to Android. */
++static void vote_frame_rate(float rate) {
++    LOGI("frame rate vote %.0f", rate);
++    const int8_t compatibility_default = 0;
++    if (set_window_frame_rate && native_window)
++        set_window_frame_rate(native_window, rate, compatibility_default);
++    frame_rate_voted = rate > 0;
++}
++
++static void withdraw_frame_rate(void) {
++    if (frame_rate_voted) vote_frame_rate(0);
++    steady_frames = 0;
++}
++
++static void set_animation_rate(float rate) {
++    if (rate == animation_rate) return;
++    animation_rate = rate;
++    if (frame_rate_voted) vote_frame_rate(rate);
++}
++
++static void frame_drawn(void) {
++    const uint64_t now = monotonic_now_ns();
++    steady_frames = now - last_frame_ns < STEADY_FRAME_GAP_NS ? steady_frames + 1 : 1;
++    last_frame_ns = now;
++    if (steady_frames < STEADY_FRAMES) return;
++    last_steady_ns = now;
++    if (!frame_rate_voted && animation_rate > 0) vote_frame_rate(animation_rate);
++}
++
+ static void replace_renderer(wayland_server_t *active_server, ANativeWindow *window) {
+     LOGI("replace renderer old-window=%p new-window=%p old-renderer=%p",
+             (void *)native_window, (void *)window, (void *)renderer);
+     trierarch_renderer_destroy(renderer);
+     renderer = NULL;
++    withdraw_frame_rate();
+     if (native_window) ANativeWindow_release(native_window);
+     native_window = window;
+     if (native_window)
+@@ -126,6 +180,9 @@ static void process_commands(wayland_server_t *active_server) {
+             trierarch_wayland_set_output_size(active_server,
+                     command->data.output_size.width, command->data.output_size.height);
+             break;
++        case HOST_COMMAND_FRAME_RATE:
++            set_animation_rate(command->data.frame_rate.rate);
++            break;
+         case HOST_COMMAND_POINTER_ABSOLUTE:
+             trierarch_pointer_move_absolute(active_server, command->data.pointer_move.x,
+                     command->data.pointer_move.y, command->data.pointer_move.time_ms);
+@@ -190,13 +247,17 @@ static bool request_vsync(void *data) {
+     return true;
+ }
+ 
++/* For what came after API 26, which the library is built for. */
++static void *android_symbol(const char *library, const char *name) {
++    void *handle = dlopen(library, RTLD_NOW);
++    return handle ? dlsym(handle, name) : NULL;
++}
++
+ /* Android calls back with the current period and again whenever it changes. */
+ static void follow_panel_refresh(wayland_server_t *active_server) {
+-    /* API 30; the library is built for 26. */
+     void (*register_callback)(AChoreographer *, void (*)(int64_t, void *), void *) = NULL;
+-    void *android = dlopen("libandroid.so", RTLD_NOW);
+-    if (android) *(void **)&register_callback =
+-            dlsym(android, "AChoreographer_registerRefreshRateCallback");
++    *(void **)&register_callback =
++            android_symbol("libandroid.so", "AChoreographer_registerRefreshRateCallback");
+     if (register_callback) register_callback(choreographer, refresh_rate_changed, active_server);
+ }
+ 
+@@ -208,6 +269,9 @@ static void *dispatch_loop(void *argument) {
+     ALooper_addFd(looper, trierarch_wayland_event_fd(active_server), wayland_ready,
+             ALOOPER_EVENT_INPUT, NULL, NULL);
+     vsync_requested = false;
++    *(void **)&set_window_frame_rate =
++            android_symbol("libnativewindow.so", "ANativeWindow_setFrameRate");
++    if (!set_window_frame_rate) LOGI("no frame rate votes on this Android");
+     choreographer = AChoreographer_getInstance();
+     if (choreographer) {
+         follow_panel_refresh(active_server);
+@@ -219,9 +283,14 @@ static void *dispatch_loop(void *argument) {
+             trierarch_wayland_dispatch(active_server);
+         process_commands(active_server);
+         if (renderer && trierarch_wayland_begin_repaint(active_server)) {
+-            if (!trierarch_renderer_render(renderer, active_server))
++            if (trierarch_renderer_render(renderer, active_server))
++                frame_drawn();
++            else
+                 trierarch_wayland_repaint_failed(active_server);
+         }
++        /* The telemetry timer brings an idle loop here once a second. */
++        if (frame_rate_voted && monotonic_now_ns() - last_steady_ns > VOTE_HOLD_NS)
++            withdraw_frame_rate();
+         trierarch_renderer_report_performance(active_server);
+ 
+         pthread_mutex_lock(&server_mutex);
+@@ -229,6 +298,7 @@ static void *dispatch_loop(void *argument) {
+         pthread_mutex_unlock(&server_mutex);
+         if (!running) break;
+     }
++    withdraw_frame_rate();
+     ALooper_removeFd(looper, trierarch_wayland_event_fd(active_server));
+     return NULL;
+ }
+@@ -328,6 +398,19 @@ Java_app_trierarch_wayland_WaylandBridge_nativeSetOutputSize(JNIEnv *env, jobjec
+     if (!queued) free(command);
+ }
+ 
++JNIEXPORT void JNICALL
++Java_app_trierarch_wayland_WaylandBridge_nativeSetFrameRate(JNIEnv *env, jobject object,
++        jfloat rate) {
++    (void)env; (void)object;
++    struct host_command *command = new_command(HOST_COMMAND_FRAME_RATE);
++    if (!command) return;
++    command->data.frame_rate.rate = rate;
++    pthread_mutex_lock(&server_mutex);
++    bool queued = enqueue_command_locked(command);
++    pthread_mutex_unlock(&server_mutex);
++    if (!queued) free(command);
++}
++
+ static void enqueue_pointer_move(enum host_command_type type, float x, float y, uint32_t time_ms) {
+     struct host_command *command = new_command(type);
+     if (!command) return;
+diff --git a/wayland-host/tests/host/test_dispatch_loop.c b/wayland-host/tests/host/test_dispatch_loop.c
+index d534933..ad441c1 100644
+--- a/wayland-host/tests/host/test_dispatch_loop.c
++++ b/wayland-host/tests/host/test_dispatch_loop.c
+@@ -1,5 +1,9 @@
+ /* Runs the app's own dispatch loop and renderer, on a fake looper, panel and
+  * Vulkan presenter. */
++#include <dlfcn.h>
++static void *android_function(const char *library, const char *name);
++#define dlopen(library, flags) ((void *)library)
++#define dlsym(library, name) android_function(library, name)
+ #include "../../src/jni_bridge.c"
+ 
+ #include <assert.h>
+@@ -17,6 +21,8 @@
+ 
+ static atomic_int wakeups, frames_shown;
+ static atomic_bool vsync_lost;
++static _Atomic float voted_rate;
++static atomic_int votes;
+ 
+ /* The dispatch thread owns these. */
+ static int looper_fd, looper_ident;
+@@ -120,6 +126,18 @@ void ANativeWindow_release(ANativeWindow *window) { (void)window; }
+ int32_t ANativeWindow_getWidth(ANativeWindow *window) { (void)window; return 640; }
+ int32_t ANativeWindow_getHeight(ANativeWindow *window) { (void)window; return 480; }
+ 
++static int32_t record_vote(ANativeWindow *window, float rate, int8_t compatibility) {
++    assert(window && compatibility == 0);
++    voted_rate = rate;
++    votes++;
++    return 0;
++}
++/* libandroid.so does not export it. */
++static void *android_function(const char *library, const char *name) {
++    return strcmp(library, "libnativewindow.so") == 0 &&
++            strcmp(name, "ANativeWindow_setFrameRate") == 0 ? (void *)record_vote : NULL;
++}
++
+ static const char *get_string(JNIEnv *env, jstring string, jboolean *copied) {
+     (void)env; (void)copied;
+     return string;
+@@ -190,6 +208,13 @@ static void draw_frames(struct client *client, int frames) {
+     }
+ }
+ 
++static void wait_for_vote(float rate) {
++    for (int i = 0; voted_rate != rate; i++) {
++        assert(i < 300);
++        usleep(10000);
++    }
++}
++
+ int main(void) {
+     alarm(20);
+     char template[] = "/tmp/trierarch-dispatch-loop-XXXXXX";
+@@ -200,6 +225,7 @@ int main(void) {
+     int window;
+     assert(BRIDGE(nativeStart)(&env, NULL, runtime_dir, "shm", 100));
+     BRIDGE(nativeAttachSurface)(&env, NULL, &window);
++    BRIDGE(nativeSetFrameRate)(&env, NULL, 120);
+ 
+     /* With nothing to show, painting must not be tried again and again.  The
+      * telemetry timer still fires once a second. */
+@@ -248,6 +274,28 @@ int main(void) {
+     draw_frames(&client, 2);
+     assert(posted_max == 1);
+ 
++    /* A vote holds the panel at its rate, so it lasts as long as an animation:
++     * not for an idle desktop, nor for one with a blinking cursor. */
++    draw_frames(&client, FRAMES);
++    wait_for_vote(120);
++    BRIDGE(nativeSetFrameRate)(&env, NULL, 90);
++    wait_for_vote(90);
++    wait_for_vote(0);
++    const int votes_before = votes;
++    for (int i = 0; i < 6; i++) {
++        usleep(250000);
++        draw_frames(&client, 1);
++    }
++    assert(votes == votes_before);
++
++    /* A window is given back without a vote on it. */
++    draw_frames(&client, FRAMES);
++    wait_for_vote(90);
++    const int votes_attached = votes;
++    BRIDGE(nativeAttachSurface)(&env, NULL, NULL);
++    usleep(300000);
++    assert(voted_rate == 0 && votes == votes_attached + 1);
++
+     for (int i = 0; i < 2; i++) wl_buffer_destroy(client.buffers[i]);
+     xdg_toplevel_destroy(toplevel);
+     xdg_surface_destroy(xdg_surface);
+-- 
+2.51.0.windows.2
+

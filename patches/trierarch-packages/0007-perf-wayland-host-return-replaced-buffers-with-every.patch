@@ -1,0 +1,340 @@
+From 9eb5e4b226fb842c72ba9810cf41ebecc77949f0 Mon Sep 17 00:00:00 2001
+From: hypnodroid <iam@aaronherres.com>
+Date: Wed, 30 Dec 2026 07:53:37 -0700
+Subject: [PATCH 07/11] perf(wayland-host): return replaced buffers with every
+ frame
+
+The release timer let one group of buffers go every 16.67 ms. At 120 frames
+a second that returns half of them and the queue of the rest never shrinks:
+600 of 1200 in a simulated 10 s run.
+
+Buffers reach this point only when the GPU has finished with them, and at
+most once per frame, so the frames already pace them. Remove the timer and
+the ready list.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ wayland-host/src/buffer_shm.c      | 87 +++---------------------------
+ wayland-host/src/compositor.c      | 59 +-------------------
+ wayland-host/src/renderer.c        | 10 ++--
+ wayland-host/src/server_internal.h | 17 ------
+ 4 files changed, 11 insertions(+), 162 deletions(-)
+
+diff --git a/wayland-host/src/buffer_shm.c b/wayland-host/src/buffer_shm.c
+index 7e962b9..907849f 100644
+--- a/wayland-host/src/buffer_shm.c
++++ b/wayland-host/src/buffer_shm.c
+@@ -25,25 +25,18 @@ static void pool_unref(struct shm_pool *pool);
+ 
+ /* Buffers replaced by a new commit keep the reference the surface held until
+  * the renderer has completed every frame that could still have sampled them.
+- * Entries start on a "pending" list and are moved to a "ready" list at that
+- * safe point; the release timer then returns them to the client at the output
+- * cadence.  A separate entry per defer (rather than a pointer inside
+- * shm_buffer) is required: a client may attach the same wl_buffer again before
+- * its release arrives, and every commit transfers another reference. */
++ * A separate entry per defer (rather than a pointer inside shm_buffer) is
++ * required: a client may attach the same wl_buffer again before its release
++ * arrives, and every commit transfers another reference. */
+ struct deferred_release_entry {
+     struct shm_buffer *buffer;
+     struct deferred_release_entry *next;
+-    uint64_t release_at_ns;
+ };
+ 
+ static pthread_mutex_t deferred_release_lock = PTHREAD_MUTEX_INITIALIZER;
+ static struct deferred_release_entry *deferred_pending_head;
+ static struct deferred_release_entry *deferred_pending_tail;
+ static unsigned int deferred_pending_count;
+-static struct deferred_release_entry *deferred_ready_head;
+-static struct deferred_release_entry *deferred_ready_tail;
+-static unsigned int deferred_ready_count;
+-static uint64_t deferred_last_release_ns;
+ 
+ static void release_entry(struct deferred_release_entry *entry) {
+     struct shm_buffer *buffer = entry->buffer;
+@@ -81,7 +74,7 @@ void trierarch_defer_buffer_release(struct shm_buffer *buffer) {
+     else deferred_pending_head = entry;
+     deferred_pending_tail = entry;
+     deferred_pending_count++;
+-    const unsigned int depth = deferred_pending_count + deferred_ready_count;
++    const unsigned int depth = deferred_pending_count;
+     buffer->deferred_refs++;
+     pthread_mutex_unlock(&deferred_release_lock);
+ 
+@@ -91,11 +84,6 @@ void trierarch_defer_buffer_release(struct shm_buffer *buffer) {
+             buffer->server->diag_deferred_duplicates++;
+         if (buffer->server->diag_deferred_depth_max < depth)
+             buffer->server->diag_deferred_depth_max = depth;
+-        if (depth > TRIERARCH_MAX_DEFERRED_RELEASES) {
+-            buffer->server->diag_deferred_overflow++;
+-            if (buffer->server->diag_deferred_overflow <= 8)
+-                LOGW("deferred release backlog depth=%u; dropping pacing", depth);
+-        }
+         if (buffer->server->diag_deferred_enqueued <= 8)
+             LOGI("deferred release enqueue buffer=%p %dx%d refs=%u busy=%u depth=%u",
+                     (void *)buffer, buffer->width, buffer->height,
+@@ -103,67 +91,13 @@ void trierarch_defer_buffer_release(struct shm_buffer *buffer) {
+     }
+ }
+ 
+-uint64_t trierarch_mark_deferred_releases_ready(uint64_t now_ns,
+-        uint64_t interval_ns) {
+-    pthread_mutex_lock(&deferred_release_lock);
+-    if (!deferred_pending_head) {
+-        const uint64_t next = deferred_ready_head
+-                ? deferred_ready_head->release_at_ns : 0;
+-        pthread_mutex_unlock(&deferred_release_lock);
+-        return next;
+-    }
+-    uint64_t release_at = now_ns;
+-    if (interval_ns && release_at < deferred_last_release_ns + interval_ns)
+-        release_at = deferred_last_release_ns + interval_ns;
+-    deferred_last_release_ns = release_at;
+-    for (struct deferred_release_entry *entry = deferred_pending_head; entry;
+-            entry = entry->next)
+-        entry->release_at_ns = release_at;
+-    if (deferred_ready_tail) deferred_ready_tail->next = deferred_pending_head;
+-    else deferred_ready_head = deferred_pending_head;
+-    deferred_ready_tail = deferred_pending_tail;
+-    deferred_ready_count += deferred_pending_count;
+-    deferred_pending_head = deferred_pending_tail = NULL;
+-    deferred_pending_count = 0;
+-    const uint64_t next = deferred_ready_head->release_at_ns;
+-    pthread_mutex_unlock(&deferred_release_lock);
+-    return next;
+-}
+-
+-uint64_t trierarch_release_ready_releases(uint64_t now_ns) {
+-    pthread_mutex_lock(&deferred_release_lock);
+-    struct deferred_release_entry *due = NULL;
+-    struct deferred_release_entry **due_tail = &due;
+-    while (deferred_ready_head && deferred_ready_head->release_at_ns <= now_ns) {
+-        struct deferred_release_entry *entry = deferred_ready_head;
+-        deferred_ready_head = entry->next;
+-        if (!deferred_ready_head) deferred_ready_tail = NULL;
+-        deferred_ready_count--;
+-        entry->next = NULL;
+-        *due_tail = entry;
+-        due_tail = &entry->next;
+-    }
+-    const uint64_t next = deferred_ready_head
+-            ? deferred_ready_head->release_at_ns : 0;
+-    pthread_mutex_unlock(&deferred_release_lock);
+-
+-    while (due) {
+-        struct deferred_release_entry *next_entry = due->next;
+-        release_entry(due);
+-        due = next_entry;
+-    }
+-    return next;
+-}
+-
++/* Call only once the GPU has finished every frame that could still have sampled
++ * the buffers replaced by commits.  Once per frame is the pacing. */
+ void trierarch_flush_deferred_releases(void) {
+     pthread_mutex_lock(&deferred_release_lock);
+     struct deferred_release_entry *pending = deferred_pending_head;
+-    struct deferred_release_entry *ready = deferred_ready_head;
+     deferred_pending_head = deferred_pending_tail = NULL;
+-    deferred_ready_head = deferred_ready_tail = NULL;
+     deferred_pending_count = 0;
+-    deferred_ready_count = 0;
+-    deferred_last_release_ns = 0;
+     pthread_mutex_unlock(&deferred_release_lock);
+ 
+     while (pending) {
+@@ -171,15 +105,6 @@ void trierarch_flush_deferred_releases(void) {
+         release_entry(pending);
+         pending = next;
+     }
+-    while (ready) {
+-        struct deferred_release_entry *next = ready->next;
+-        release_entry(ready);
+-        ready = next;
+-    }
+-}
+-
+-void trierarch_drain_deferred_releases(void) {
+-    trierarch_flush_deferred_releases();
+ }
+ 
+ void trierarch_buffer_ref(struct shm_buffer *buffer) {
+diff --git a/wayland-host/src/compositor.c b/wayland-host/src/compositor.c
+index 355044a..2ba88f2 100644
+--- a/wayland-host/src/compositor.c
++++ b/wayland-host/src/compositor.c
+@@ -63,54 +63,6 @@ static int repaint_timer_fired(int fd, uint32_t mask, void *data) {
+     return 0;
+ }
+ 
+-static void arm_release_timer(struct wayland_server *server, uint64_t at_ns) {
+-    if (!server || server->release_fd < 0) return;
+-    uint64_t now = monotonic_now_ns();
+-    if (at_ns <= now) at_ns = now + 1000000ULL;
+-    uint64_t delay = at_ns - now;
+-    const struct itimerspec spec = {
+-        .it_value = { .tv_sec = (time_t)(delay / 1000000000ULL),
+-                      .tv_nsec = (long)(delay % 1000000000ULL) },
+-    };
+-    if (timerfd_settime(server->release_fd, 0, &spec, NULL) != 0) {
+-        __android_log_print(ANDROID_LOG_WARN, TRIERARCH_TAG,
+-                "unable to arm buffer release timer: %s", strerror(errno));
+-        /* The safe point already established that the GPU is done.  Do not
+-         * let a broken timer pin the backlog; return it now. */
+-        trierarch_release_ready_releases(UINT64_MAX);
+-    }
+-}
+-
+-static int release_timer_fired(int fd, uint32_t mask, void *data) {
+-    struct wayland_server *server = data;
+-    drain_counter_fd(fd, mask, data);
+-    uint64_t next = trierarch_release_ready_releases(monotonic_now_ns());
+-    if (next) arm_release_timer(server, next);
+-    return 0;
+-}
+-
+-/* Called by the renderer only after the GPU has finished every frame that
+- * could still have sampled the buffers replaced by commits.  The entries move
+- * to the ready list here; the timer gives them back to the client on the
+- * output cadence instead of in one burst at commit time. */
+-void trierarch_wayland_release_deferred(struct wayland_server *server) {
+-    if (!server) return;
+-    const unsigned int pending = trierarch_deferred_release_count();
+-    if (!pending) return;
+-    uint64_t interval = server->release_interval_ns;
+-    if (pending > TRIERARCH_MAX_DEFERRED_RELEASES) interval = 0;
+-    uint64_t next = trierarch_mark_deferred_releases_ready(
+-            monotonic_now_ns(), interval);
+-    if (!next) return;
+-    if (server->release_source) {
+-        arm_release_timer(server, next);
+-    } else {
+-        /* No timer source (timerfd creation failed): the safe point already
+-         * proved the GPU is done, so return everything now rather than pin it. */
+-        trierarch_release_ready_releases(UINT64_MAX);
+-    }
+-}
+-
+ wayland_server_t *trierarch_wayland_create(const char *runtime_dir, bool dmabuf_enabled,
+         int desktop_scale_percent) {
+     struct wayland_server *server = calloc(1, sizeof(*server));
+@@ -121,8 +73,6 @@ wayland_server_t *trierarch_wayland_create(const char *runtime_dir, bool dmabuf_
+     server->wake_fd = -1;
+     server->telemetry_fd = -1;
+     server->repaint_fd = -1;
+-    server->release_fd = -1;
+-    server->release_interval_ns = OUTPUT_REPAINT_INTERVAL_NS;
+     server->display = wl_display_create();
+     server->event_loop = server->display ? wl_display_get_event_loop(server->display) : NULL;
+     if (!server->display || !server->event_loop) {
+@@ -161,7 +111,6 @@ wayland_server_t *trierarch_wayland_create(const char *runtime_dir, bool dmabuf_
+     server->wake_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+     server->telemetry_fd = timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC | TFD_NONBLOCK);
+     server->repaint_fd = timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC | TFD_NONBLOCK);
+-    server->release_fd = timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC | TFD_NONBLOCK);
+     if (server->wake_fd >= 0) {
+         server->wake_source = wl_event_loop_add_fd(server->event_loop, server->wake_fd,
+                 WL_EVENT_READABLE, drain_counter_fd, server);
+@@ -180,10 +129,6 @@ wayland_server_t *trierarch_wayland_create(const char *runtime_dir, bool dmabuf_
+         server->repaint_source = wl_event_loop_add_fd(server->event_loop, server->repaint_fd,
+                 WL_EVENT_READABLE, repaint_timer_fired, server);
+     }
+-    if (server->release_fd >= 0) {
+-        server->release_source = wl_event_loop_add_fd(server->event_loop, server->release_fd,
+-                WL_EVENT_READABLE, release_timer_fired, server);
+-    }
+     if (!server->display || !server->runtime_dir ||
+             !server->wake_source || !server->telemetry_source || !server->repaint_source ||
+             wl_display_add_socket(server->display, "wayland-trierarch") < 0) {
+@@ -275,13 +220,11 @@ void trierarch_wayland_destroy(wayland_server_t *server) {
+     if (server->wake_source) wl_event_source_remove(server->wake_source);
+     if (server->telemetry_source) wl_event_source_remove(server->telemetry_source);
+     if (server->repaint_source) wl_event_source_remove(server->repaint_source);
+-    if (server->release_source) wl_event_source_remove(server->release_source);
+-    trierarch_drain_deferred_releases();
++    trierarch_flush_deferred_releases();
+     if (server->display) wl_display_destroy(server->display);
+     if (server->wake_fd >= 0) close(server->wake_fd);
+     if (server->telemetry_fd >= 0) close(server->telemetry_fd);
+     if (server->repaint_fd >= 0) close(server->repaint_fd);
+-    if (server->release_fd >= 0) close(server->release_fd);
+     free(server->runtime_dir);
+     free(server);
+ }
+diff --git a/wayland-host/src/renderer.c b/wayland-host/src/renderer.c
+index 4eeb8f2..3727f29 100644
+--- a/wayland-host/src/renderer.c
++++ b/wayland-host/src/renderer.c
+@@ -1068,11 +1068,9 @@ bool trierarch_renderer_render(struct renderer_context *renderer,
+                     buffer->format);
+         }
+         if (result == 0) {
+-            /* The Vulkan presenter already waited for the queue, so every
+-             * buffer replaced by the commits dispatched for this frame can be
+-             * returned to its client now.  The release timer paces the actual
+-             * wl_buffer.release at the output cadence. */
+-            trierarch_wayland_release_deferred(server);
++            /* The presenter waited for the previous frame before this one, so
++             * the buffers this frame replaced are idle. */
++            trierarch_flush_deferred_releases();
+             trierarch_wayland_frame_presented(server,
+                     (uint32_t)(monotonic_ns() / 1000000ULL));
+             server->perf_render_count++;
+@@ -1098,7 +1096,7 @@ bool trierarch_renderer_render(struct renderer_context *renderer,
+      * to release both the guest buffers replaced by commits and the vtest
+      * AHBs drawn in that frame. */
+     tvg_scanout_begin_frame();
+-    trierarch_wayland_release_deferred(server);
++    trierarch_flush_deferred_releases();
+     uint64_t render_started_ns = monotonic_ns();
+     bool surface_updated = renderer->observed_surface_commits != server->perf_surface_commit_generation
+             || renderer->observed_surface_damage != server->perf_surface_damage_generation;
+diff --git a/wayland-host/src/server_internal.h b/wayland-host/src/server_internal.h
+index acefa24..3850897 100644
+--- a/wayland-host/src/server_internal.h
++++ b/wayland-host/src/server_internal.h
+@@ -35,12 +35,6 @@ void trierarch_seat_refresh_focus(struct wayland_server *server);
+ #define TRIERARCH_WL_COMPOSITOR_VERSION 6
+ #define TRIERARCH_WL_SEAT_VERSION 9
+ 
+-/* Bound the deferred-release backlog.  Above this depth the release is no
+- * longer paced: the host hands buffers back as soon as the renderer has
+- * completed the frame that used them, so a stalled compositor cannot pin an
+- * unbounded amount of guest memory. */
+-#define TRIERARCH_MAX_DEFERRED_RELEASES 64
+-
+ /* Keep the packed 32-bit formats shared by the dma-buf and renderer paths.
+  * On little-endian systems the byte order exposed by GL_RGBA differs between
+  * the ARGB/XRGB and ABGR/XBGR families, so the renderer must inspect the
+@@ -200,15 +194,9 @@ struct wayland_server {
+     struct wl_event_source *wake_source;
+     struct wl_event_source *telemetry_source;
+     struct wl_event_source *repaint_source;
+-    /* Paced buffer-release timer.  Deferred buffers are only moved here after
+-     * the renderer has completed the frame that could still have sampled
+-     * them; the timer then returns them to the client at the output cadence. */
+-    struct wl_event_source *release_source;
+     int wake_fd;
+     int telemetry_fd;
+     int repaint_fd;
+-    int release_fd;
+-    uint64_t release_interval_ns;
+     struct wl_list surfaces;
+     /* One compositor-side wrapper per live EGL wl_buffer resource. */
+     struct wl_list egl_buffers;
+@@ -361,11 +349,6 @@ void trierarch_buffer_unref(struct shm_buffer *buffer);
+ void trierarch_defer_buffer_release(struct shm_buffer *buffer);
+ void trierarch_flush_deferred_releases(void);
+ unsigned int trierarch_deferred_release_count(void);
+-uint64_t trierarch_mark_deferred_releases_ready(uint64_t now_ns,
+-        uint64_t interval_ns);
+-uint64_t trierarch_release_ready_releases(uint64_t now_ns);
+-void trierarch_drain_deferred_releases(void);
+-void trierarch_wayland_release_deferred(struct wayland_server *server);
+ void trierarch_buffer_destroy_storage(struct shm_buffer *buffer);
+ void trierarch_shm_buffer_release(struct shm_buffer *buffer);
+ struct shm_buffer *trierarch_dmabuf_buffer_from_resource(struct wl_resource *resource);
+-- 
+2.51.0.windows.2
+

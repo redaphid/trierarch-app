@@ -5,20 +5,18 @@ import android.content.SharedPreferences
 import android.graphics.Color
 import android.graphics.PointF
 import android.graphics.drawable.GradientDrawable
+import android.view.Gravity
 import android.view.View
 import android.view.animation.DecelerateInterpolator
 import android.widget.FrameLayout
-import androidx.appcompat.widget.AppCompatImageView
-import kotlin.math.PI
-import kotlin.math.atan2
-import kotlin.math.cos
+import androidx.appcompat.widget.AppCompatTextView
 import kotlin.math.min
-import kotlin.math.sin
 import kotlin.math.roundToInt
 
 data class FloatingMenuAction(
     val id: String,
     val icon: Int,
+    val label: String,
     val contentDescription: String,
     val onClick: () -> Unit,
 )
@@ -30,9 +28,8 @@ class FloatingActionMenuView(
     context: Context,
     preferences: SharedPreferences,
 ) : FrameLayout(context) {
-    private val orbSize = context.dp(48)
-    private val fanRadius = context.dp(108).toFloat()
-    private val satellites = mutableListOf<AppCompatImageView>()
+    private val satelliteHeight = context.dp(48)
+    private val satellites = mutableListOf<View>()
     private val mainOrb = FloatingMenuOrbView(
         context = context,
         preferences = preferences,
@@ -100,8 +97,8 @@ class FloatingActionMenuView(
         expanded = true
         mainOrb.playShellBounce(launching = true)
         val targets = satelliteTargets()
-        val origin = satelliteOrigin()
         satellites.zip(targets).forEachIndexed { index, (satellite, target) ->
+            val origin = satelliteOrigin(satellite)
             satellite.animate().cancel()
             satellite.x = origin.x
             satellite.y = origin.y
@@ -127,8 +124,8 @@ class FloatingActionMenuView(
         expanded = false
         if (withBounce) mainOrb.playShellBounce(launching = false)
         val launchDelay = if (withBounce) BOUNCE_LAUNCH_DELAY else 0L
-        val origin = satelliteOrigin()
         satellites.forEachIndexed { index, satellite ->
+            val origin = satelliteOrigin(satellite)
             satellite.animate().cancel()
             satellite.animate()
                 .x(origin.x)
@@ -155,71 +152,35 @@ class FloatingActionMenuView(
         }
     }
 
-    /** Chooses a satellite fan toward the largest safe interior area. */
-    private fun satelliteTargets(): List<PointF> {
-        if (width == 0 || height == 0) return satellites.map { PointF(mainOrb.x, mainOrb.y) }
-        val usableHeight = (height - imeBottomInset).coerceAtLeast(orbSize)
-        val centerX = mainOrb.x + mainOrb.width / 2f
-        val centerY = mainOrb.y + mainOrb.height / 2f
-        val preferred = angleOf(usableHeight / 2f - centerY, width / 2f - centerX)
-        val fullTurn = (PI * 2.0).toFloat()
-        val candidateAxes = (0 until 8)
-            .map { index -> -PI.toFloat() + index * (fullTurn / 8f) }
-            .sortedBy { angularDistance(it, preferred) }
+    private fun satelliteTargets(): List<PointF> = menuPositions(
+        orb = MenuBox(mainOrb.x.roundToInt(), mainOrb.y.roundToInt(), mainOrb.width, mainOrb.height),
+        widths = satellites.map { it.width },
+        height = satelliteHeight,
+        gap = context.dp(8),
+        areaWidth = width,
+        areaHeight = height - imeBottomInset,
+    ).map { PointF(it.left.toFloat(), it.top.toFloat()) }
 
-        val offsets = satelliteAngleOffsets()
-        return candidateAxes
-            .map { axis -> offsets.map { offset -> pointFor(centerX, centerY, axis + offset) } }
-            .firstOrNull { points -> points.all(::fitsUsableArea) }
-            ?: offsets.map { offset -> pointFor(centerX, centerY, preferred + offset).clampToUsableArea() }
-    }
-
-    private fun satelliteAngleOffsets(): List<Float> = when (satellites.size) {
-        0 -> emptyList()
-        1 -> listOf(0f)
-        2 -> listOf(-24f, 24f)
-        3 -> listOf(-36f, 0f, 36f)
-        else -> List(satellites.size) { index ->
-            val progress = index.toFloat() / satellites.lastIndex
-            -48f + 96f * progress
-        }
-    }.map { degrees -> Math.toRadians(degrees.toDouble()).toFloat() }
-
-    private fun pointFor(centerX: Float, centerY: Float, angle: Float): PointF = PointF(
-        centerX + fanRadius * cos(angle.toDouble()).toFloat() - orbSize / 2f,
-        centerY + fanRadius * sin(angle.toDouble()).toFloat() - orbSize / 2f,
+    private fun satelliteOrigin(satellite: View): PointF = PointF(
+        mainOrb.x + (mainOrb.width - satellite.width) / 2f,
+        mainOrb.y + (mainOrb.height - satellite.height) / 2f,
     )
 
-    private fun satelliteOrigin(): PointF = PointF(
-        mainOrb.x + (mainOrb.width - orbSize) / 2f,
-        mainOrb.y + (mainOrb.height - orbSize) / 2f,
-    )
-
-    private fun fitsUsableArea(point: PointF): Boolean =
-        point.x >= 0f && point.y >= 0f && point.x + orbSize <= width && point.y + orbSize <= height - imeBottomInset
-
-    private fun PointF.clampToUsableArea(): PointF = PointF(
-        x.coerceIn(0f, (width - orbSize).coerceAtLeast(0).toFloat()),
-        y.coerceIn(0f, (height - imeBottomInset - orbSize).coerceAtLeast(0).toFloat()),
-    )
-
-    private fun angularDistance(first: Float, second: Float): Float {
-        val difference = kotlin.math.abs(first - second)
-        return min(difference, (PI * 2).toFloat() - difference)
-    }
-
-    private fun angleOf(y: Float, x: Float): Float = atan2(y.toDouble(), x.toDouble()).toFloat()
-
-    private fun createSatellite(action: FloatingMenuAction): AppCompatImageView = AppCompatImageView(context).apply {
-        layoutParams = LayoutParams(orbSize, orbSize)
+    private fun createSatellite(action: FloatingMenuAction): View = AppCompatTextView(context).apply {
+        layoutParams = LayoutParams(LayoutParams.WRAP_CONTENT, satelliteHeight)
         tag = action.id
         contentDescription = action.contentDescription
-        scaleType = android.widget.ImageView.ScaleType.CENTER_INSIDE
-        setPadding(context.dp(12), context.dp(12), context.dp(12), context.dp(12))
-        setImageResource(action.icon)
+        text = action.label
+        textSize = 14f
+        setTextColor(Color.WHITE)
+        isSingleLine = true
+        gravity = Gravity.CENTER_VERTICAL
+        setPaddingRelative(context.dp(12), 0, context.dp(16), 0)
+        compoundDrawablePadding = context.dp(8)
+        setCompoundDrawablesRelativeWithIntrinsicBounds(action.icon, 0, 0, 0)
         background = GradientDrawable().apply {
-            shape = GradientDrawable.OVAL
-            setColor(Color.argb(170, 38, 42, 54))
+            cornerRadius = satelliteHeight / 2f
+            setColor(Color.argb(235, 38, 42, 54))
             setStroke(context.dp(1), Color.argb(155, 218, 232, 255))
         }
         elevation = context.dp(6).toFloat()
@@ -243,5 +204,44 @@ class FloatingActionMenuView(
         const val STAGGER_MILLIS = 28L
         const val COLLAPSE_STAGGER_MILLIS = 16L
         const val BOUNCE_LAUNCH_DELAY = 54L
+    }
+}
+
+internal data class MenuBox(val left: Int, val top: Int, val width: Int, val height: Int) {
+    val right get() = left + width
+    val bottom get() = top + height
+}
+
+/**
+ * Stacks the menu's buttons beside the orb, on its roomier side, or above or
+ * below it where neither side is wide enough. In an area too low for the stack
+ * the buttons overlap instead of leaving it.
+ */
+internal fun menuPositions(
+    orb: MenuBox,
+    widths: List<Int>,
+    height: Int,
+    gap: Int,
+    areaWidth: Int,
+    areaHeight: Int,
+): List<MenuBox> {
+    if (widths.isEmpty()) return emptyList()
+    val step = min(height + gap, (areaHeight - height).coerceAtLeast(0) / widths.lastIndex.coerceAtLeast(1))
+    val stackHeight = step * widths.lastIndex + height
+    val roomLeft = orb.left - gap
+    val roomRight = areaWidth - orb.right - gap
+    val beside = maxOf(roomLeft, roomRight) >= widths.max()
+    val top = when {
+        beside -> orb.top + (orb.height - stackHeight) / 2
+        orb.top > areaHeight - orb.bottom -> orb.top - gap - stackHeight
+        else -> orb.bottom + gap
+    }.coerceIn(0, (areaHeight - stackHeight).coerceAtLeast(0))
+    return widths.mapIndexed { index, width ->
+        val left = when {
+            !beside -> orb.left + (orb.width - width) / 2
+            roomLeft > roomRight -> roomLeft - width
+            else -> orb.right + gap
+        }.coerceIn(0, (areaWidth - width).coerceAtLeast(0))
+        MenuBox(left, top + index * step, width, height)
     }
 }

@@ -1,0 +1,585 @@
+From 1fd2923d90b6049c2ae2d2a63977807651397ae7 Mon Sep 17 00:00:00 2001
+From: hypnodroid <iam@aaronherres.com>
+Date: Wed, 30 Dec 2026 08:29:42 -0700
+Subject: [PATCH 14/14] test(wayland-host): run the dispatch loop and renderer
+ on the host
+
+The loop in jni_bridge.c and the Vulkan path of renderer.c were stubbed out
+of every host test. Run both on a fake looper, choreographer and presenter:
+each frame returns the buffer it replaced, an empty scene does not keep
+waking the thread, and one vsync callback at a time is outstanding.
+
+vulkan_presenter.c needs the Vulkan headers and stays untested here.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01BkVxNRLzGqcEYFeGH15ecY
+---
+ wayland-host/tests/host/build_server_test.sh  |   4 +-
+ wayland-host/tests/host/run_leaks.sh          |   2 +-
+ wayland-host/tests/host/stubs/EGL/egl.h       |  58 ++++
+ wayland-host/tests/host/stubs/EGL/eglext.h    |   1 +
+ wayland-host/tests/host/stubs/GLES2/gl2.h     |  49 ++++
+ wayland-host/tests/host/stubs/GLES2/gl2ext.h  |   1 +
+ .../tests/host/stubs/android/choreographer.h  |   7 +
+ wayland-host/tests/host/stubs/android/log.h   |   1 +
+ .../tests/host/stubs/android/looper.h         |  12 +
+ .../tests/host/stubs/android/native_window.h  |   5 +
+ .../host/stubs/android/native_window_jni.h    |   6 +
+ wayland-host/tests/host/stubs/jni.h           |  19 ++
+ wayland-host/tests/host/test_dispatch_loop.c  | 264 ++++++++++++++++++
+ 13 files changed, 427 insertions(+), 2 deletions(-)
+ create mode 100644 wayland-host/tests/host/stubs/EGL/egl.h
+ create mode 100644 wayland-host/tests/host/stubs/EGL/eglext.h
+ create mode 100644 wayland-host/tests/host/stubs/GLES2/gl2.h
+ create mode 100644 wayland-host/tests/host/stubs/GLES2/gl2ext.h
+ create mode 100644 wayland-host/tests/host/stubs/android/choreographer.h
+ create mode 100644 wayland-host/tests/host/stubs/android/looper.h
+ create mode 100644 wayland-host/tests/host/stubs/android/native_window_jni.h
+ create mode 100644 wayland-host/tests/host/stubs/jni.h
+ create mode 100644 wayland-host/tests/host/test_dispatch_loop.c
+
+diff --git a/wayland-host/tests/host/build_server_test.sh b/wayland-host/tests/host/build_server_test.sh
+index 534af87..e5eae23 100755
+--- a/wayland-host/tests/host/build_server_test.sh
++++ b/wayland-host/tests/host/build_server_test.sh
+@@ -44,7 +44,6 @@ protocol_sources=("$protocol_dir"/*-protocol.c)
+ stubs=(
+     tests/host/stubs/ahb_stub.c
+     tests/host/stubs/tvg_stub.c
+-    tests/host/stubs/renderer_stub.c
+ )
+ sources_paths=()
+ for source in "${sources[@]}"; do
+@@ -54,6 +53,7 @@ done
+ build_and_run() {
+     local name="$1"
+     local source="$2"
++    local renderer="${3:-tests/host/stubs/renderer_stub.c}"
+     if [[ -n "${HOST_TEST:-}" && "$name" != "$HOST_TEST" ]]; then
+         return 0
+     fi
+@@ -68,6 +68,7 @@ build_and_run() {
+         "${sources_paths[@]}" \
+         "${protocol_sources[@]}" \
+         "${stubs[@]}" \
++        "$renderer" \
+         "$package_dir/tests/host/$source" \
+         -ldl $client_libs $server_libs "${sanitize_flags[@]}" -o "$build_dir/$name"
+     "$build_dir/$name"
+@@ -79,3 +80,4 @@ build_and_run test_dmabuf_feedback test_dmabuf_feedback.c
+ build_and_run test_seat_input test_seat_input.c
+ build_and_run test_aux_protocols test_aux_protocols.c
+ build_and_run test_repaint_pacing test_repaint_pacing.c
++build_and_run test_dispatch_loop test_dispatch_loop.c src/renderer.c
+diff --git a/wayland-host/tests/host/run_leaks.sh b/wayland-host/tests/host/run_leaks.sh
+index 125f432..2a6994d 100755
+--- a/wayland-host/tests/host/run_leaks.sh
++++ b/wayland-host/tests/host/run_leaks.sh
+@@ -5,7 +5,7 @@ export SANITIZE="${SANITIZE:-address}"
+ export ASAN_OPTIONS="${ASAN_OPTIONS:-detect_leaks=1:abort_on_error=1:print_stacktrace=1}"
+ export LSAN_OPTIONS="${LSAN_OPTIONS:-print_suppressions=1}"
+ 
+-tests="${HOST_TESTS:-${HOST_TEST:-test_server_create test_client_shm test_dmabuf_feedback test_seat_input test_aux_protocols test_repaint_pacing}}"
++tests="${HOST_TESTS:-${HOST_TEST:-test_server_create test_client_shm test_dmabuf_feedback test_seat_input test_aux_protocols test_repaint_pacing test_dispatch_loop}}"
+ for test_name in $tests; do
+     HOST_TEST="$test_name" "$(dirname "${BASH_SOURCE[0]}")/run.sh"
+ done
+diff --git a/wayland-host/tests/host/stubs/EGL/egl.h b/wayland-host/tests/host/stubs/EGL/egl.h
+new file mode 100644
+index 0000000..6247e93
+--- /dev/null
++++ b/wayland-host/tests/host/stubs/EGL/egl.h
+@@ -0,0 +1,58 @@
++/* Lets renderer.c build where there is no EGL.  There is no display either, so
++ * only its Vulkan path runs. */
++#ifndef TRIERARCH_TEST_EGL_H
++#define TRIERARCH_TEST_EGL_H
++#include <android/native_window.h>
++#include <stdint.h>
++typedef int32_t EGLint;
++typedef unsigned int EGLBoolean;
++typedef unsigned int EGLenum;
++typedef uint64_t EGLTime;
++typedef uint64_t EGLTimeKHR;
++typedef void *EGLClientBuffer;
++typedef void *EGLConfig;
++typedef void *EGLContext;
++typedef void *EGLDisplay;
++typedef void *EGLImage;
++typedef void *EGLImageKHR;
++typedef void *EGLSurface;
++typedef void *EGLSyncKHR;
++
++#define EGL_DEFAULT_DISPLAY NULL
++#define EGL_NO_CONTEXT NULL
++#define EGL_NO_DISPLAY NULL
++#define EGL_NO_IMAGE_KHR NULL
++#define EGL_NO_SURFACE NULL
++enum {
++    EGL_ALPHA_SIZE, EGL_BLUE_SIZE, EGL_CONDITION_SATISFIED_KHR, EGL_CONTEXT_CLIENT_VERSION,
++    EGL_EXTENSIONS, EGL_GREEN_SIZE, EGL_HEIGHT, EGL_IMAGE_PRESERVED_KHR, EGL_NONE,
++    EGL_OPENGL_ES2_BIT, EGL_RED_SIZE, EGL_RENDERABLE_TYPE, EGL_SURFACE_TYPE, EGL_TRUE,
++    EGL_WIDTH, EGL_WINDOW_BIT,
++};
++
++static inline EGLDisplay eglGetDisplay(void *native) { (void)native; return EGL_NO_DISPLAY; }
++static inline void *eglGetProcAddress(const char *name) { (void)name; return NULL; }
++static inline const char *eglQueryString(EGLDisplay display, EGLint name) {
++    (void)display; (void)name; return NULL;
++}
++static inline EGLBoolean eglChooseConfig(EGLDisplay display, const EGLint *attributes,
++        EGLConfig *configs, EGLint size, EGLint *count) {
++    (void)display; (void)attributes; (void)configs; (void)size; (void)count; return 0;
++}
++static inline EGLContext eglCreateContext(EGLDisplay display, EGLConfig config,
++        EGLContext share, const EGLint *attributes) {
++    (void)display; (void)config; (void)share; (void)attributes; return EGL_NO_CONTEXT;
++}
++static inline EGLSurface eglCreateWindowSurface(EGLDisplay display, EGLConfig config,
++        ANativeWindow *window, const EGLint *attributes) {
++    (void)display; (void)config; (void)window; (void)attributes; return EGL_NO_SURFACE;
++}
++#define eglDestroyContext(...) ((void)0)
++#define eglDestroySurface(...) ((void)0)
++#define eglInitialize(...) 0
++#define eglMakeCurrent(...) eglGetError()
++#define eglQuerySurface(...) ((void)0)
++#define eglSwapBuffers(...) 0
++#define eglTerminate(...) ((void)0)
++static inline EGLint eglGetError(void) { return 0; }
++#endif
+diff --git a/wayland-host/tests/host/stubs/EGL/eglext.h b/wayland-host/tests/host/stubs/EGL/eglext.h
+new file mode 100644
+index 0000000..13eef0d
+--- /dev/null
++++ b/wayland-host/tests/host/stubs/EGL/eglext.h
+@@ -0,0 +1 @@
++#include <EGL/egl.h>
+diff --git a/wayland-host/tests/host/stubs/GLES2/gl2.h b/wayland-host/tests/host/stubs/GLES2/gl2.h
+new file mode 100644
+index 0000000..3ad1361
+--- /dev/null
++++ b/wayland-host/tests/host/stubs/GLES2/gl2.h
+@@ -0,0 +1,49 @@
++#ifndef TRIERARCH_TEST_GL2_H
++#define TRIERARCH_TEST_GL2_H
++typedef unsigned int GLenum;
++typedef unsigned int GLuint;
++typedef int GLint;
++typedef float GLfloat;
++typedef void *GLeglImageOES;
++enum {
++    GL_BLEND, GL_COLOR_BUFFER_BIT, GL_COMPILE_STATUS, GL_FALSE, GL_FLOAT, GL_FRAGMENT_SHADER,
++    GL_LINEAR, GL_LINK_STATUS, GL_NO_ERROR, GL_ONE, GL_ONE_MINUS_SRC_ALPHA, GL_RGBA,
++    GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_TEXTURE_MIN_FILTER, GL_TRIANGLE_STRIP,
++    GL_UNSIGNED_BYTE, GL_VERTEX_SHADER,
++};
++
++static inline void gl_ignore(int unused, ...) { (void)unused; }
++#define glGetUniformLocation(program, name) 0
++#define glAttachShader(...) gl_ignore(0, ##__VA_ARGS__)
++#define glBindAttribLocation(...) gl_ignore(0, ##__VA_ARGS__)
++#define glBindTexture(...) gl_ignore(0, ##__VA_ARGS__)
++#define glBlendFunc(...) gl_ignore(0, ##__VA_ARGS__)
++#define glClear(...) gl_ignore(0, ##__VA_ARGS__)
++#define glClearColor(...) gl_ignore(0, ##__VA_ARGS__)
++#define glCompileShader(...) gl_ignore(0, ##__VA_ARGS__)
++#define glCreateProgram(...) 0
++#define glCreateShader(...) 0
++#define glDeleteProgram(...) gl_ignore(0, ##__VA_ARGS__)
++#define glDeleteShader(...) gl_ignore(0, ##__VA_ARGS__)
++#define glDeleteTextures(...) gl_ignore(0, ##__VA_ARGS__)
++#define glDisable(...) gl_ignore(0, ##__VA_ARGS__)
++#define glDisableVertexAttribArray(...) gl_ignore(0, ##__VA_ARGS__)
++#define glDrawArrays(...) gl_ignore(0, ##__VA_ARGS__)
++#define glEnable(...) gl_ignore(0, ##__VA_ARGS__)
++#define glEnableVertexAttribArray(...) gl_ignore(0, ##__VA_ARGS__)
++#define glFinish(...) gl_ignore(0, ##__VA_ARGS__)
++#define glFlush(...) gl_ignore(0, ##__VA_ARGS__)
++#define glGenTextures(...) gl_ignore(0, ##__VA_ARGS__)
++#define glGetError(...) 0
++#define glGetProgramiv(...) gl_ignore(0, ##__VA_ARGS__)
++#define glGetShaderInfoLog(...) gl_ignore(0, ##__VA_ARGS__)
++#define glGetShaderiv(...) gl_ignore(0, ##__VA_ARGS__)
++#define glLinkProgram(...) gl_ignore(0, ##__VA_ARGS__)
++#define glShaderSource(...) gl_ignore(0, ##__VA_ARGS__)
++#define glTexImage2D(...) gl_ignore(0, ##__VA_ARGS__)
++#define glTexParameteri(...) gl_ignore(0, ##__VA_ARGS__)
++#define glUniform1f(...) gl_ignore(0, ##__VA_ARGS__)
++#define glUseProgram(...) gl_ignore(0, ##__VA_ARGS__)
++#define glVertexAttribPointer(...) gl_ignore(0, ##__VA_ARGS__)
++#define glViewport(...) gl_ignore(0, ##__VA_ARGS__)
++#endif
+diff --git a/wayland-host/tests/host/stubs/GLES2/gl2ext.h b/wayland-host/tests/host/stubs/GLES2/gl2ext.h
+new file mode 100644
+index 0000000..c99fdcd
+--- /dev/null
++++ b/wayland-host/tests/host/stubs/GLES2/gl2ext.h
+@@ -0,0 +1 @@
++#include <GLES2/gl2.h>
+diff --git a/wayland-host/tests/host/stubs/android/choreographer.h b/wayland-host/tests/host/stubs/android/choreographer.h
+new file mode 100644
+index 0000000..0f4a708
+--- /dev/null
++++ b/wayland-host/tests/host/stubs/android/choreographer.h
+@@ -0,0 +1,7 @@
++#ifndef TRIERARCH_TEST_CHOREOGRAPHER_H
++#define TRIERARCH_TEST_CHOREOGRAPHER_H
++typedef struct AChoreographer AChoreographer;
++typedef void (*AChoreographer_frameCallback)(long vsync_ns, void *data);
++AChoreographer *AChoreographer_getInstance(void);
++void AChoreographer_postFrameCallback(AChoreographer *, AChoreographer_frameCallback, void *data);
++#endif
+diff --git a/wayland-host/tests/host/stubs/android/log.h b/wayland-host/tests/host/stubs/android/log.h
+index 65e2495..475c71e 100644
+--- a/wayland-host/tests/host/stubs/android/log.h
++++ b/wayland-host/tests/host/stubs/android/log.h
+@@ -1,5 +1,6 @@
+ #ifndef TRIERARCH_TEST_ANDROID_LOG_H
+ #define TRIERARCH_TEST_ANDROID_LOG_H
++#include <stdarg.h>
+ #include <stdio.h>
+ #define ANDROID_LOG_INFO 4
+ #define ANDROID_LOG_WARN 5
+diff --git a/wayland-host/tests/host/stubs/android/looper.h b/wayland-host/tests/host/stubs/android/looper.h
+new file mode 100644
+index 0000000..3cf5d82
+--- /dev/null
++++ b/wayland-host/tests/host/stubs/android/looper.h
+@@ -0,0 +1,12 @@
++#ifndef TRIERARCH_TEST_LOOPER_H
++#define TRIERARCH_TEST_LOOPER_H
++typedef struct ALooper ALooper;
++typedef int (*ALooper_callbackFunc)(int fd, int events, void *data);
++#define ALOOPER_PREPARE_ALLOW_NON_CALLBACKS 1
++#define ALOOPER_EVENT_INPUT 1
++#define ALOOPER_POLL_CALLBACK (-2)
++ALooper *ALooper_prepare(int options);
++int ALooper_addFd(ALooper *, int fd, int ident, int events, ALooper_callbackFunc, void *data);
++int ALooper_removeFd(ALooper *, int fd);
++int ALooper_pollOnce(int timeout_ms, int *fd, int *events, void **data);
++#endif
+diff --git a/wayland-host/tests/host/stubs/android/native_window.h b/wayland-host/tests/host/stubs/android/native_window.h
+index c9a0ee4..bb927bc 100644
+--- a/wayland-host/tests/host/stubs/android/native_window.h
++++ b/wayland-host/tests/host/stubs/android/native_window.h
+@@ -1,4 +1,9 @@
+ #ifndef TRIERARCH_TEST_ANATIVE_WINDOW_H
+ #define TRIERARCH_TEST_ANATIVE_WINDOW_H
++#include <stdint.h>
+ typedef struct ANativeWindow ANativeWindow;
++void ANativeWindow_acquire(ANativeWindow *);
++void ANativeWindow_release(ANativeWindow *);
++int32_t ANativeWindow_getWidth(ANativeWindow *);
++int32_t ANativeWindow_getHeight(ANativeWindow *);
+ #endif
+diff --git a/wayland-host/tests/host/stubs/android/native_window_jni.h b/wayland-host/tests/host/stubs/android/native_window_jni.h
+new file mode 100644
+index 0000000..677cd67
+--- /dev/null
++++ b/wayland-host/tests/host/stubs/android/native_window_jni.h
+@@ -0,0 +1,6 @@
++#ifndef TRIERARCH_TEST_NATIVE_WINDOW_JNI_H
++#define TRIERARCH_TEST_NATIVE_WINDOW_JNI_H
++#include <android/native_window.h>
++#include <jni.h>
++ANativeWindow *ANativeWindow_fromSurface(JNIEnv *, jobject);
++#endif
+diff --git a/wayland-host/tests/host/stubs/jni.h b/wayland-host/tests/host/stubs/jni.h
+new file mode 100644
+index 0000000..6f134a7
+--- /dev/null
++++ b/wayland-host/tests/host/stubs/jni.h
+@@ -0,0 +1,19 @@
++#ifndef TRIERARCH_TEST_JNI_H
++#define TRIERARCH_TEST_JNI_H
++#include <stdint.h>
++typedef void *jobject;
++typedef jobject jstring;
++typedef int32_t jint;
++typedef float jfloat;
++typedef uint8_t jboolean;
++#define JNI_FALSE 0
++#define JNI_TRUE 1
++#define JNIEXPORT
++#define JNICALL
++struct JNINativeInterface;
++typedef const struct JNINativeInterface *JNIEnv;
++struct JNINativeInterface {
++    const char *(*GetStringUTFChars)(JNIEnv *, jstring, jboolean *);
++    void (*ReleaseStringUTFChars)(JNIEnv *, jstring, const char *);
++};
++#endif
+diff --git a/wayland-host/tests/host/test_dispatch_loop.c b/wayland-host/tests/host/test_dispatch_loop.c
+new file mode 100644
+index 0000000..d534933
+--- /dev/null
++++ b/wayland-host/tests/host/test_dispatch_loop.c
+@@ -0,0 +1,264 @@
++/* Runs the app's own dispatch loop and renderer, on a fake looper, panel and
++ * Vulkan presenter. */
++#include "../../src/jni_bridge.c"
++
++#include <assert.h>
++#include <poll.h>
++#include <stdatomic.h>
++#include <stdio.h>
++#include <sys/mman.h>
++#include <time.h>
++#include <unistd.h>
++#include <wayland-client.h>
++#include "xdg-shell-client-protocol.h"
++
++#define VSYNC_PERIOD_NS (1000000000L / 120)
++#define FRAMES 20
++
++static atomic_int wakeups, frames_shown;
++static atomic_bool vsync_lost;
++
++/* The dispatch thread owns these. */
++static int looper_fd, looper_ident;
++static struct { AChoreographer_frameCallback callback; void *data; } posted[16];
++static atomic_int posted_count, posted_max;
++
++static long now_ns(void) {
++    struct timespec now;
++    clock_gettime(CLOCK_MONOTONIC, &now);
++    return now.tv_sec * 1000000000L + now.tv_nsec;
++}
++
++ALooper *ALooper_prepare(int options) { (void)options; return (ALooper *)&looper_fd; }
++
++int ALooper_addFd(ALooper *looper, int fd, int ident, int events,
++        ALooper_callbackFunc callback, void *data) {
++    (void)looper; (void)events; (void)callback; (void)data;
++    looper_fd = fd;
++    looper_ident = ident;
++    return 1;
++}
++
++int ALooper_removeFd(ALooper *looper, int fd) { (void)looper; (void)fd; return 1; }
++
++int ALooper_pollOnce(int timeout_ms, int *fd, int *events, void **data) {
++    (void)fd; (void)events; (void)data;
++    assert(timeout_ms == -1);
++    const bool vsync_coming = posted_count && !vsync_lost;
++    const long until_vsync = VSYNC_PERIOD_NS - now_ns() % VSYNC_PERIOD_NS;
++    const struct timespec timeout = { .tv_nsec = until_vsync };
++    struct pollfd wayland = { .fd = looper_fd, .events = POLLIN };
++    const int ready = ppoll(&wayland, 1, vsync_coming ? &timeout : NULL, NULL);
++    wakeups++;
++    if (ready) return looper_ident;
++    const int count = posted_count;
++    posted_count = 0;
++    for (int i = 0; i < count; i++) posted[i].callback(now_ns(), posted[i].data);
++    return ALOOPER_POLL_CALLBACK;
++}
++
++AChoreographer *AChoreographer_getInstance(void) { return (AChoreographer *)&posted; }
++
++void AChoreographer_postFrameCallback(AChoreographer *unused,
++        AChoreographer_frameCallback callback, void *data) {
++    (void)unused;
++    assert(posted_count < 16);
++    posted[posted_count].callback = callback;
++    posted[posted_count].data = data;
++    posted_count++;
++    if (posted_count > posted_max) posted_max = posted_count;
++}
++
++bool trierarch_vulkan_presenter_configured(void) { return true; }
++trierarch_vulkan_presenter *trierarch_vulkan_presenter_create(ANativeWindow *window) {
++    return (trierarch_vulkan_presenter *)window;
++}
++void trierarch_vulkan_presenter_destroy(trierarch_vulkan_presenter *presenter) { (void)presenter; }
++void trierarch_vulkan_presenter_wait_idle(trierarch_vulkan_presenter *presenter) { (void)presenter; }
++void trierarch_vulkan_presenter_set_cursor(trierarch_vulkan_presenter *presenter,
++        const struct trierarch_vulkan_draw *cursor) { (void)presenter; (void)cursor; }
++int trierarch_vulkan_presenter_present_scene(trierarch_vulkan_presenter *presenter,
++        const struct trierarch_vulkan_draw *draws, int count,
++        const struct trierarch_output_transform *transform,
++        const struct trierarch_vulkan_draw *cursor) {
++    (void)presenter; (void)draws; (void)count; (void)transform; (void)cursor;
++    return -1;
++}
++int trierarch_vulkan_presenter_present_keyed(trierarch_vulkan_presenter *presenter,
++        unsigned long long key, int fd, int width, int height, int stride,
++        unsigned int offset, unsigned int format, unsigned long long modifier) {
++    (void)presenter; (void)key; (void)fd; (void)width; (void)height; (void)stride;
++    (void)offset; (void)format; (void)modifier;
++    return -1;
++}
++int trierarch_vulkan_presenter_present_shm(trierarch_vulkan_presenter *presenter,
++        const void *data, int width, int height, int stride, unsigned int format) {
++    (void)presenter; (void)data; (void)width; (void)height; (void)stride; (void)format;
++    frames_shown++;
++    return 0;
++}
++bool trierarch_vulkan_dmabuf_probe_configured(void) { return false; }
++int trierarch_vulkan_probe_dmabuf(int fd, int width, int height, int stride,
++        unsigned int format, unsigned long long modifier) {
++    (void)fd; (void)width; (void)height; (void)stride; (void)format; (void)modifier;
++    return -1;
++}
++void trierarch_vulkan_configure_dmabuf_probe(const char *library, const char *driver,
++        const char *hook, const char *tmp) { (void)library; (void)driver; (void)hook; (void)tmp; }
++int trierarch_vulkan_presenter_self_test(ANativeWindow *window, const char *library,
++        const char *driver, const char *hook, const char *tmp) {
++    (void)window; (void)library; (void)driver; (void)hook; (void)tmp;
++    return -1;
++}
++
++ANativeWindow *ANativeWindow_fromSurface(JNIEnv *env, jobject surface) {
++    (void)env;
++    return surface;
++}
++void ANativeWindow_acquire(ANativeWindow *window) { (void)window; }
++void ANativeWindow_release(ANativeWindow *window) { (void)window; }
++int32_t ANativeWindow_getWidth(ANativeWindow *window) { (void)window; return 640; }
++int32_t ANativeWindow_getHeight(ANativeWindow *window) { (void)window; return 480; }
++
++static const char *get_string(JNIEnv *env, jstring string, jboolean *copied) {
++    (void)env; (void)copied;
++    return string;
++}
++static void release_string(JNIEnv *env, jstring string, const char *chars) {
++    (void)env; (void)string; (void)chars;
++}
++
++#define BRIDGE(name) Java_app_trierarch_wayland_WaylandBridge_##name
++
++struct client {
++    struct wl_display *display;
++    struct wl_compositor *compositor;
++    struct wl_shm *shm;
++    struct xdg_wm_base *wm_base;
++    struct wl_surface *surface;
++    struct wl_buffer *buffers[2];
++    bool configured;
++    bool frame_done;
++    int released;
++};
++
++static void registry_global(void *data, struct wl_registry *registry, uint32_t name,
++        const char *interface, uint32_t version) {
++    struct client *client = data;
++    (void)version;
++    if (strcmp(interface, wl_compositor_interface.name) == 0)
++        client->compositor = wl_registry_bind(registry, name, &wl_compositor_interface, 4);
++    else if (strcmp(interface, wl_shm_interface.name) == 0)
++        client->shm = wl_registry_bind(registry, name, &wl_shm_interface, 1);
++    else if (strcmp(interface, xdg_wm_base_interface.name) == 0)
++        client->wm_base = wl_registry_bind(registry, name, &xdg_wm_base_interface, 1);
++}
++static void registry_global_remove(void *data, struct wl_registry *registry, uint32_t name) {
++    (void)data; (void)registry; (void)name;
++}
++static const struct wl_registry_listener registry_listener = {
++    .global = registry_global, .global_remove = registry_global_remove,
++};
++
++static void configure(void *data, struct xdg_surface *surface, uint32_t serial) {
++    xdg_surface_ack_configure(surface, serial);
++    ((struct client *)data)->configured = true;
++}
++static const struct xdg_surface_listener xdg_surface_listener = { .configure = configure };
++
++static void buffer_released(void *data, struct wl_buffer *buffer) {
++    (void)buffer;
++    ((struct client *)data)->released++;
++}
++static const struct wl_buffer_listener buffer_listener = { .release = buffer_released };
++
++static void frame_done(void *data, struct wl_callback *callback, uint32_t time_ms) {
++    (void)time_ms;
++    wl_callback_destroy(callback);
++    ((struct client *)data)->frame_done = true;
++}
++static const struct wl_callback_listener frame_listener = { .done = frame_done };
++
++static void draw_frames(struct client *client, int frames) {
++    for (int i = 0; i < frames; i++) {
++        client->frame_done = false;
++        wl_callback_add_listener(wl_surface_frame(client->surface), &frame_listener, client);
++        wl_surface_attach(client->surface, client->buffers[i % 2], 0, 0);
++        wl_surface_damage(client->surface, 0, 0, 640, 480);
++        wl_surface_commit(client->surface);
++        while (!client->frame_done) assert(wl_display_dispatch(client->display) >= 0);
++    }
++}
++
++int main(void) {
++    alarm(20);
++    char template[] = "/tmp/trierarch-dispatch-loop-XXXXXX";
++    char *runtime_dir = mkdtemp(template);
++    assert(runtime_dir != NULL);
++    const struct JNINativeInterface functions = { get_string, release_string };
++    JNIEnv env = &functions;
++    int window;
++    assert(BRIDGE(nativeStart)(&env, NULL, runtime_dir, "shm", 100));
++    BRIDGE(nativeAttachSurface)(&env, NULL, &window);
++
++    /* With nothing to show, painting must not be tried again and again.  The
++     * telemetry timer still fires once a second. */
++    usleep(100000);
++    const int before = wakeups;
++    usleep(500000);
++    assert(wakeups - before < 10);
++
++    struct client client = {0};
++    client.display = wl_display_connect("wayland-trierarch");
++    assert(client.display != NULL);
++    struct wl_registry *registry = wl_display_get_registry(client.display);
++    wl_registry_add_listener(registry, &registry_listener, &client);
++    assert(wl_display_roundtrip(client.display) >= 0);
++    assert(client.compositor && client.shm && client.wm_base);
++    client.surface = wl_compositor_create_surface(client.compositor);
++    struct xdg_surface *xdg_surface = xdg_wm_base_get_xdg_surface(client.wm_base, client.surface);
++    xdg_surface_add_listener(xdg_surface, &xdg_surface_listener, &client);
++    struct xdg_toplevel *toplevel = xdg_surface_get_toplevel(xdg_surface);
++    wl_surface_commit(client.surface);
++    while (!client.configured) assert(wl_display_dispatch(client.display) >= 0);
++
++    const int size = 640 * 480 * 4;
++    const int fd = memfd_create("trierarch-dispatch-loop", MFD_CLOEXEC);
++    assert(fd >= 0 && ftruncate(fd, 2 * size) == 0);
++    struct wl_shm_pool *pool = wl_shm_create_pool(client.shm, fd, 2 * size);
++    for (int i = 0; i < 2; i++) {
++        client.buffers[i] = wl_shm_pool_create_buffer(pool, i * size, 640, 480, 640 * 4,
++                WL_SHM_FORMAT_ARGB8888);
++        wl_buffer_add_listener(client.buffers[i], &buffer_listener, &client);
++    }
++    wl_shm_pool_destroy(pool);
++    close(fd);
++
++    /* Each frame returns the buffer it replaced; the last one stays on screen. */
++    draw_frames(&client, FRAMES);
++    assert(wl_display_roundtrip(client.display) >= 0);
++    assert(frames_shown >= FRAMES);
++    assert(client.released == FRAMES - 1);
++
++    /* While the panel is silent the fallback timer paints, and the callback
++     * already posted has to serve for the vsync that ends the silence. */
++    vsync_lost = true;
++    draw_frames(&client, 4);
++    vsync_lost = false;
++    draw_frames(&client, 2);
++    assert(posted_max == 1);
++
++    for (int i = 0; i < 2; i++) wl_buffer_destroy(client.buffers[i]);
++    xdg_toplevel_destroy(toplevel);
++    xdg_surface_destroy(xdg_surface);
++    wl_surface_destroy(client.surface);
++    xdg_wm_base_destroy(client.wm_base);
++    wl_shm_destroy(client.shm);
++    wl_compositor_destroy(client.compositor);
++    wl_registry_destroy(registry);
++    wl_display_disconnect(client.display);
++    BRIDGE(nativeStop)(&env, NULL);
++    rmdir(runtime_dir);
++    puts("dispatch loop test passed");
++    return 0;
++}
+-- 
+2.51.0.windows.2
+

@@ -69,8 +69,9 @@ The important boundaries are:
 ### Android UI
 
 `MainActivity` hosts a `TerminalView`, a `WaylandSurfaceView` and the X11
-`LorieView` facade. The floating menu switches between the internal shell, a
-runtime terminal, X11 and Wayland, and toggles the keyboard.
+`LorieView` facade. On a desktop the floating menu toggles the keyboard and
+sets the keyboard and pointer modes. In the internal shell, which the "Linux
+rescue" launcher entry opens, it goes back to Linux.
 
 Input is delivered through the terminal view, the Wayland surface or the X11
 input adapter. The IME bridge is only used on the Wayland desktop path.

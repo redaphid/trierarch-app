@@ -66,7 +66,8 @@ flowchart TB
 ### Android UI
 
 `MainActivity` 承载 `TerminalView`、`WaylandSurfaceView` 和 X11 `LorieView`。
-浮动菜单在内部 shell、runtime 终端、X11、Wayland 之间切换，并控制键盘。
+浮动菜单在桌面上控制键盘、键盘模式和指针模式；在内部 shell（由 “Linux rescue” 图标打开）
+中返回 Linux。
 
 输入通过终端 view、Wayland surface 或 X11 input adapter 进入 guest。IME bridge
 只用于 Wayland 桌面路径。

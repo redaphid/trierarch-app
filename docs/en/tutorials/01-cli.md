@@ -22,7 +22,8 @@ trierarch import ARCHIVE --name NAME
 trierarch remove NAME
 ```
 
-Run these commands in the Trierarch shell, not in an unrelated Android terminal.
+Run these commands in the Android shell that the **Linux rescue** icon opens, not in an
+unrelated Android terminal.
 
 ## Create and edit a profile
 

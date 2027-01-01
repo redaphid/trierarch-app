@@ -27,33 +27,17 @@
             android:exported="true"
             android:launchMode="singleTask"
             android:windowSoftInputMode="adjustResize">
-            <intent-filter>
-                <action android:name="android.intent.action.MAIN" />
-
-                <category android:name="android.intent.category.LAUNCHER" />
-            </intent-filter>
-            <!-- wren: opening the app boots (or shows) the Hyprland desktop.
-                 The "Trierarch shell" entry below opens the plain shell. -->
+            <!-- wren: no launcher entry of its own, but scripts and the
+                 notification start it, which boots (or shows) the desktop. -->
             <meta-data
                 android:name="app.trierarch.profile"
                 android:value="trierarch-arch-proot-hyprland" />
         </activity>
-        <!-- The app's own shell, without starting a profile: for recovery
-             when the desktop will not start. -->
-        <activity-alias
-            android:name=".ShellLauncher"
-            android:exported="true"
-            android:label="@string/shell_launcher"
-            android:targetActivity=".MainActivity">
-            <intent-filter>
-                <action android:name="android.intent.action.MAIN" />
-
-                <category android:name="android.intent.category.LAUNCHER" />
-            </intent-filter>
-        </activity-alias>
         <!-- A home-screen entry straight into one profile. Static shortcuts
              would launch with FLAG_ACTIVITY_CLEAR_TASK and destroy the running
-             session's activity, so this is an alias instead. -->
+             session's activity, so this is an alias instead. android:order
+             makes it the one getLaunchIntentForPackage finds: the build writes
+             the aliases in reverse. -->
         <activity-alias
             android:name=".HyprlandLauncher"
             android:exported="true"
@@ -61,7 +45,7 @@
             android:label="@string/hyprland_launcher"
             android:roundIcon="@drawable/ic_launcher_desktop"
             android:targetActivity=".MainActivity">
-            <intent-filter>
+            <intent-filter android:order="1">
                 <action android:name="android.intent.action.MAIN" />
 
                 <category android:name="android.intent.category.LAUNCHER" />
@@ -69,6 +53,21 @@
             <meta-data
                 android:name="app.trierarch.profile"
                 android:value="trierarch-arch-proot-hyprland" />
+        </activity-alias>
+        <!-- Android's shell, without starting a profile: for recovery when the
+             desktop will not start. -->
+        <activity-alias
+            android:name=".ShellLauncher"
+            android:exported="true"
+            android:icon="@drawable/ic_launcher_rescue"
+            android:label="@string/shell_launcher"
+            android:roundIcon="@drawable/ic_launcher_rescue"
+            android:targetActivity=".MainActivity">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
         </activity-alias>
         <service
             android:name=".LinuxService"

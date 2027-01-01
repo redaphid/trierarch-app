@@ -67,16 +67,21 @@ object WaylandBridge {
         nativeAttachSurface(surface)
     }
 
-    /** Forget a Surface that is no longer valid, without touching the host. */
+    /** Stops drawing. The host sleeps until the next [attachSurface]. */
     @JvmStatic
     fun detachSurface(surface: Surface) {
-        if (lastSurface === surface) lastSurface = null
+        if (lastSurface !== surface) return
+        lastSurface = null
+        nativeAttachSurface(null)
     }
 
     @JvmStatic
     fun setOutputSize(width: Int, height: Int) {
         if (width > 0 && height > 0) nativeSetOutputSize(width, height)
     }
+
+    /** The rate the host asks Android for while the guest is animating. */
+    @JvmStatic fun setFrameRate(rate: Float) = nativeSetFrameRate(rate)
 
     @JvmStatic fun movePointerAbsolute(x: Float, y: Float, timeMillis: Int) =
         nativeMovePointerAbsolute(x, y, timeMillis)
@@ -147,8 +152,9 @@ object WaylandBridge {
         desktopScalePercent: Int,
     ): Boolean
     private external fun nativeStop()
-    private external fun nativeAttachSurface(surface: Surface)
+    private external fun nativeAttachSurface(surface: Surface?)
     private external fun nativeSetOutputSize(width: Int, height: Int)
+    private external fun nativeSetFrameRate(rate: Float)
     private external fun nativeMovePointerAbsolute(x: Float, y: Float, timeMillis: Int)
     private external fun nativeMovePointerRelative(deltaX: Float, deltaY: Float, timeMillis: Int)
     private external fun nativeSetPointerButton(button: Int, pressed: Boolean, timeMillis: Int)

@@ -46,8 +46,8 @@ by default. Doing so fails with:
 open rootfs archive: Permission denied (os error 13)
 ```
 
-Download the archive into the app-private home directory from the Trierarch
-shell:
+Download the archive into the app-private home directory from the Android
+shell ("Linux rescue"):
 
 ```sh
 cd ~

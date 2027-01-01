@@ -1,0 +1,34 @@
+From 0114d450358098b2a7a338168103660e872f2526 Mon Sep 17 00:00:00 2001
+From: hypnodroid <iam@aaronherres.com>
+Date: Wed, 30 Dec 2026 09:00:27 -0700
+Subject: [PATCH] test(wayland-host): one frame rate vote for a whole animation
+
+Voting again on every frame passed the test.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01BkVxNRLzGqcEYFeGH15ecY
+---
+ wayland-host/tests/host/test_dispatch_loop.c | 5 ++++-
+ 1 file changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/wayland-host/tests/host/test_dispatch_loop.c b/wayland-host/tests/host/test_dispatch_loop.c
+index ad441c1..d7e0aa1 100644
+--- a/wayland-host/tests/host/test_dispatch_loop.c
++++ b/wayland-host/tests/host/test_dispatch_loop.c
+@@ -288,9 +288,12 @@ int main(void) {
+     }
+     assert(votes == votes_before);
+ 
+-    /* A window is given back without a vote on it. */
++    /* One vote does for the whole animation. */
+     draw_frames(&client, FRAMES);
+     wait_for_vote(90);
++    assert(votes == votes_before + 1);
++
++    /* A window is given back without a vote on it. */
+     const int votes_attached = votes;
+     BRIDGE(nativeAttachSurface)(&env, NULL, NULL);
+     usleep(300000);
+-- 
+2.51.0.windows.2
+

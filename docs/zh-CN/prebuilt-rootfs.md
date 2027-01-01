@@ -45,7 +45,7 @@ trierarch setup --runtime proot
 
 它会下载并校验归档，导入为 `trierarch-arch`，然后创建 PRoot Hyprland 和 Plasma profile。
 
-如果要手动导入其他归档，再在 Trierarch shell 里下载。Android 的 Scoped Storage 可能让 importer 无法直接
+如果要手动导入其他归档，再在 Android shell（“Linux rescue” 图标）里下载。Android 的 Scoped Storage 可能让 importer 无法直接
 读取 `/sdcard/Download`。
 
 ```sh

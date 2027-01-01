@@ -30,7 +30,9 @@ object InternalShellLaunchSpec {
                     *) REPLY="${'$'}PWD" ;;
                 esac
             }
-            PS1='${'$'}{| trierarch_prompt_path; }${'$'} '
+            PS1='android:${'$'}{| trierarch_prompt_path; }${'$'} '
+            echo "Android's shell, not Linux. No Linux programs."
+            echo "Back to Linux: round button, or the Linux icon."
             """.trimIndent() + "\n",
         )
         check(shellInitializationFile.isFile) {
